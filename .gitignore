@@ -1,0 +1,21 @@
+# Python virtual environment
+.venv/
+venv/
+
+# Python cache files
+__pycache__/
+*.py[cod]
+
+# Environment variables (kabhi commit mat karo)
+.env
+
+# Local databases, vector stores & uploaded files
+data/
+*.db
+*.sqlite3
+
+# Logs & OS/IDE files
+*.log
+.vscode/
+.DS_Store
+Thumbs.db
