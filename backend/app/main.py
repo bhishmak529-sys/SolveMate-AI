@@ -1,10 +1,10 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 2 Complete).
+FastAPI Backend Entry Point for SolveMate AI (Level 3 Complete).
 """
 
 import logging
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
@@ -12,6 +12,18 @@ from pydantic import BaseModel, Field
 
 from backend.app.agents.main_agent import run_agent_query
 from backend.app.agents.planner import ProblemPlan, analyze_problem, check_plan_quality
+from backend.app.agents.workflow import run_workflow
+from backend.app.automation.task_executor import (
+    approve_and_execute_task,
+    create_pending_task,
+    delete_checklist_item,
+    delete_task,
+    init_automation_db,
+    list_checklists,
+    list_tasks,
+    reject_task,
+    toggle_checklist_item,
+)
 from backend.app.core.config import get_settings
 from backend.app.memory.database import (
     delete_session,
@@ -43,6 +55,7 @@ logger = logging.getLogger("solvemate.api")
 async def lifespan(_app: FastAPI):
     init_db()
     init_rag_db()
+    init_automation_db()
     logger.info("SolveMate AI backend startup complete.")
     yield
 
@@ -50,7 +63,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -65,6 +78,11 @@ class ProblemRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: str | None = Field(default=None, max_length=100)
+
+
+class WorkflowRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=2000)
+    use_web_search: bool = Field(default=False)
 
 
 class HealthResponse(BaseModel):
@@ -133,6 +151,46 @@ class DocumentItem(BaseModel):
     created_at: str
 
 
+class TaskItem(BaseModel):
+    id: int
+    title: str
+    action_type: Literal["save_markdown_report", "save_checklist", "webhook_post"]
+    payload: dict[str, Any]
+    status: Literal["pending_approval", "executed", "rejected", "failed"]
+    result_text: str
+    created_at: str
+    updated_at: str
+
+
+class ManualTaskRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    action_type: Literal["save_markdown_report", "save_checklist", "webhook_post"]
+    payload: dict[str, Any]
+
+
+class WorkflowResponse(BaseModel):
+    report_title: str
+    summary: str
+    action_steps: list[str]
+    report_markdown: str
+    verification_passed: bool
+    verification_issues: list[str]
+    attempts: int
+    queued_tasks: list[TaskItem]
+
+
+class ChecklistItem(BaseModel):
+    id: int
+    project_name: str
+    item_text: str
+    is_done: bool
+    created_at: str
+
+
+class ChecklistToggleRequest(BaseModel):
+    is_done: bool
+
+
 class DeleteResponse(BaseModel):
     deleted: bool
     message: str
@@ -152,7 +210,7 @@ def health_check() -> HealthResponse:
     )
 
 
-# --- Agent Endpoints ---
+# --- Agent & Workflow Endpoints ---
 
 
 @app.post("/api/plan", response_model=PlanResponse, tags=["Agent"])
@@ -203,6 +261,108 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
             status_code=500,
             detail="Agent execution failed. Check that Ollama is running locally.",
         ) from None
+
+
+@app.post("/api/workflow/run", response_model=WorkflowResponse, tags=["Workflow"])
+def execute_workflow(request: WorkflowRequest) -> WorkflowResponse:
+    cleaned_goal = request.goal.strip()
+    if not cleaned_goal:
+        raise HTTPException(status_code=400, detail="Goal cannot be blank.")
+
+    try:
+        res = run_workflow(cleaned_goal, use_web_search=request.use_web_search)
+        return WorkflowResponse(
+            report_title=res.get("report_title", ""),
+            summary=res.get("summary", ""),
+            action_steps=res.get("action_steps", []),
+            report_markdown=res.get("report_markdown", ""),
+            verification_passed=bool(res.get("verification_passed", False)),
+            verification_issues=res.get("verification_issues", []),
+            attempts=int(res.get("attempts", 1)),
+            queued_tasks=[TaskItem(**t) for t in res.get("queued_tasks", [])],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Error while running /api/workflow/run")
+        raise HTTPException(
+            status_code=500,
+            detail="Workflow execution failed. Check that Ollama is running locally.",
+        ) from None
+
+
+# --- Human-Approval Automation & Checklist Endpoints ---
+
+
+@app.get("/api/tasks", response_model=list[TaskItem], tags=["Automation"])
+def get_all_tasks(status: str | None = Query(default=None)) -> list[TaskItem]:
+    return [TaskItem(**t) for t in list_tasks(status=status)]
+
+
+@app.post("/api/tasks", response_model=TaskItem, status_code=201, tags=["Automation"])
+def queue_manual_task(request: ManualTaskRequest) -> TaskItem:
+    task = create_pending_task(
+        title=request.title,
+        action_type=request.action_type,
+        payload=request.payload,
+    )
+    return TaskItem(**task)
+
+
+@app.post("/api/tasks/{task_id}/approve", response_model=TaskItem, tags=["Automation"])
+def approve_task(task_id: int) -> TaskItem:
+    try:
+        updated = approve_and_execute_task(task_id)
+        return TaskItem(**updated)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/tasks/{task_id}/reject", response_model=TaskItem, tags=["Automation"])
+def decline_task(task_id: int) -> TaskItem:
+    try:
+        updated = reject_task(task_id)
+        return TaskItem(**updated)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.delete("/api/tasks/{task_id}", response_model=DeleteResponse, tags=["Automation"])
+def remove_task(task_id: int) -> DeleteResponse:
+    deleted = delete_task(task_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return DeleteResponse(deleted=True, message=f"Task ID {task_id} deleted.")
+
+
+@app.get("/api/checklists", response_model=list[ChecklistItem], tags=["Automation"])
+def get_all_checklists() -> list[ChecklistItem]:
+    return [
+        ChecklistItem(
+            id=item["id"],
+            project_name=item["project_name"],
+            item_text=item["item_text"],
+            is_done=bool(item["is_done"]),
+            created_at=item["created_at"],
+        )
+        for item in list_checklists()
+    ]
+
+
+@app.patch("/api/checklists/{item_id}", response_model=DeleteResponse, tags=["Automation"])
+def update_checklist_status(item_id: int, request: ChecklistToggleRequest) -> DeleteResponse:
+    updated = toggle_checklist_item(item_id, request.is_done)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Checklist item not found.")
+    return DeleteResponse(deleted=False, message=f"Checklist item {item_id} updated.")
+
+
+@app.delete("/api/checklists/{item_id}", response_model=DeleteResponse, tags=["Automation"])
+def remove_checklist_item(item_id: int) -> DeleteResponse:
+    deleted = delete_checklist_item(item_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Checklist item not found.")
+    return DeleteResponse(deleted=True, message=f"Checklist item {item_id} deleted.")
 
 
 # --- Session History Endpoints ---
