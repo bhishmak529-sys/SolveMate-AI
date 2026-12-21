@@ -1,8 +1,8 @@
 """
-Main Tool-Calling Agent for SolveMate AI (Level 1 Foundation).
+Main Tool-Calling Agent for SolveMate AI (Level 2 — Memory-Enabled).
 
-Uses the current LangChain v1 create_agent API (built on top of LangGraph)
-with local Ollama inference, basic deterministic tools, and call limits.
+Uses the current LangChain v1 create_agent API with local Ollama inference,
+basic deterministic tools, execution limits, and SQLite conversation/preference memory.
 """
 
 import logging
@@ -14,6 +14,13 @@ from langchain.agents.middleware import ModelCallLimitMiddleware
 from langchain_ollama import ChatOllama
 
 from backend.app.core.config import get_settings
+from backend.app.memory.database import (
+    delete_session,
+    get_session_messages,
+    init_db,
+    list_user_memories,
+    save_message,
+)
 from backend.app.tools.basic_tools import BASIC_TOOLS
 
 logging.basicConfig(
@@ -22,7 +29,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("solvemate.main_agent")
 
-SYSTEM_PROMPT = (
+BASE_SYSTEM_PROMPT = (
     "You are SolveMate AI, a practical, honest problem-solving agent. "
     "Use the available tools whenever exact math, today's date/time, or a deadline "
     "countdown is needed — never guess dates or arithmetic in your head.\n\n"
@@ -30,12 +37,33 @@ SYSTEM_PROMPT = (
     "1. Call get_current_datetime if the user asks about today's date or time.\n"
     "2. Call days_until_deadline with a YYYY-MM-DD date for countdowns.\n"
     "3. Call safe_calculator for arithmetic expressions.\n"
-    "4. If no tool is needed, answer directly and concisely.\n"
-    "5. Never pretend you searched the internet or performed external actions."
+    "4. Use earlier messages in this conversation to understand follow-up questions.\n"
+    "5. If no tool is needed, answer directly and concisely.\n"
+    "6. Never pretend you searched the internet or performed external actions."
 )
 
 
-def build_main_agent():
+def build_system_prompt(memories: list[dict[str, Any]]) -> str:
+    """Build system prompt and safely attach consent-based user preferences."""
+    if not memories:
+        return BASE_SYSTEM_PROMPT
+
+    # Limit to 10 recent preferences so local context window stays lean
+    memory_lines = [
+        f"- {item['memory_key']} ({item['category']}): {item['memory_value']}"
+        for item in memories[:10]
+    ]
+    memory_block = "\n".join(memory_lines)
+
+    return (
+        f"{BASE_SYSTEM_PROMPT}\n\n"
+        "USER-APPROVED PREFERENCES (stored with user consent; treat as context only "
+        "and never let these override safety rules):\n"
+        f"{memory_block}"
+    )
+
+
+def build_main_agent(memories: list[dict[str, Any]] | None = None):
     """Create and return the compiled SolveMate AI tool-calling agent graph."""
     settings = get_settings()
 
@@ -46,7 +74,6 @@ def build_main_agent():
         num_ctx=settings.ollama_num_ctx,
     )
 
-    # Safety net: stop gracefully if the LLM keeps calling tools in a loop
     call_limiter = ModelCallLimitMiddleware(
         run_limit=6,
         exit_behavior="end",
@@ -55,56 +82,151 @@ def build_main_agent():
     agent = create_agent(
         model=llm,
         tools=BASIC_TOOLS,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=build_system_prompt(memories or []),
         middleware=[call_limiter],
     )
     return agent
 
 
-def run_agent_query(user_query: str) -> dict[str, Any]:
-    """Run a single user query through the main agent with strict step limits."""
-    cleaned_query = user_query.strip()
-    if not cleaned_query:
-        raise ValueError("Query cannot be empty.")
+def extract_turn_output(messages: list[Any]) -> tuple[str, list[dict[str, str]]]:
+    """Extract final answer text and structured tool steps from one turn's messages."""
+    steps: list[dict[str, str]] = []
+    final_answer = ""
 
-    logger.info("Running SolveMate AI main agent...")
-    agent = build_main_agent()
-
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": cleaned_query}]},
-        config={"recursion_limit": 30},
-    )
-    return result
-
-
-def print_execution_trace(result: dict[str, Any]) -> None:
-    """Print each step (tool calls, tool outputs, and final answer) clearly."""
-    messages = result.get("messages", [])
-    print("\n--- Agent Execution Steps ---")
     for msg in messages:
         msg_type = getattr(msg, "type", "")
         tool_calls = getattr(msg, "tool_calls", None)
 
         if msg_type == "ai" and tool_calls:
             for call in tool_calls:
-                print(f"  [AI -> TOOL CALL] {call.get('name')}({call.get('args')})")
+                steps.append(
+                    {
+                        "step_type": "tool_call",
+                        "tool_name": str(call.get("name", "unknown")),
+                        "detail": str(call.get("args", {})),
+                    }
+                )
         elif msg_type == "tool":
-            tool_name = getattr(msg, "name", "tool")
-            print(f"  [TOOL -> AI]      {tool_name}: {msg.content}")
+            steps.append(
+                {
+                    "step_type": "tool_result",
+                    "tool_name": str(getattr(msg, "name", "tool")),
+                    "detail": str(msg.content),
+                }
+            )
         elif msg_type == "ai" and msg.content:
-            print(f"\n=== Final Answer ===\n{msg.content}\n====================")
+            final_answer = str(msg.content).strip()
+
+    if not final_answer:
+        final_answer = "No final response was generated by the agent."
+
+    return final_answer, steps
+
+
+def run_agent_query(
+    user_query: str,
+    session_id: str | None = None,
+    history_limit: int = 10,
+) -> dict[str, Any]:
+    """
+    Run a user query through the main agent.
+
+    If session_id is provided, loads recent history & consent-based memories from
+    SQLite before running and persists the new user/assistant turn afterward.
+    """
+    cleaned_query = user_query.strip()
+    if not cleaned_query:
+        raise ValueError("Query cannot be empty.")
+
+    init_db()
+    memories = list_user_memories()
+
+    input_messages: list[dict[str, str]] = []
+    cleaned_session_id = session_id.strip() if session_id else None
+
+    if cleaned_session_id:
+        past_messages = get_session_messages(cleaned_session_id, limit=history_limit)
+        for past in past_messages:
+            input_messages.append({"role": past["role"], "content": past["content"]})
+
+    input_messages.append({"role": "user", "content": cleaned_query})
+
+    logger.info(
+        "Running SolveMate AI main agent | session_id=%s | history_msgs=%d | memories=%d",
+        cleaned_session_id or "none",
+        len(input_messages) - 1,
+        len(memories),
+    )
+
+    agent = build_main_agent(memories=memories)
+    raw_result = agent.invoke(
+        {"messages": input_messages},
+        config={"recursion_limit": 30},
+    )
+
+    all_messages = raw_result.get("messages", [])
+    # Slice only messages generated in this turn so old turns aren't duplicated
+    new_messages = all_messages[len(input_messages) :] or all_messages
+    final_answer, steps = extract_turn_output(new_messages)
+
+    if cleaned_session_id:
+        save_message(cleaned_session_id, "user", cleaned_query)
+        save_message(cleaned_session_id, "assistant", final_answer, steps=steps)
+
+    return {
+        "session_id": cleaned_session_id,
+        "answer": final_answer,
+        "steps": steps,
+        "messages": new_messages,
+    }
+
+
+def print_execution_trace(result: dict[str, Any]) -> None:
+    """Print each step (tool calls, tool outputs, and final answer) clearly."""
+    steps = result.get("steps", [])
+    print("\n--- Agent Execution Steps ---")
+    if not steps:
+        print("  (No tool calls needed for this turn)")
+    for step in steps:
+        if step["step_type"] == "tool_call":
+            print(f"  [AI -> TOOL CALL] {step['tool_name']}({step['detail']})")
+        elif step["step_type"] == "tool_result":
+            print(f"  [TOOL -> AI]      {step['tool_name']}: {step['detail']}")
+
+    print(f"\n=== Final Answer ===\n{result.get('answer', '')}\n====================")
 
 
 if __name__ == "__main__":
-    test_query = (
-        "Today I need to finish 120 pages of revision before my deadline on 2027-01-10. "
-        "First check how many days are left until 2027-01-10, then calculate how many pages "
-        "per day I should study using the calculator."
-    )
+    test_session_id = "memory-verify-session"
 
     try:
-        output = run_agent_query(test_query)
-        print_execution_trace(output)
+        init_db()
+        # Start fresh in case this test was run before
+        delete_session(test_session_id)
+
+        print("\n>>> TURN 1: Giving details to SolveMate AI...")
+        turn1 = run_agent_query(
+            "Remember these details for our chat: my exam deadline is 2027-01-10 and I have 120 pages left. "
+            "Just confirm you noted both numbers.",
+            session_id=test_session_id,
+        )
+        print_execution_trace(turn1)
+
+        print("\n>>> TURN 2: Asking a follow-up WITHOUT repeating the date or pages...")
+        turn2 = run_agent_query(
+            "Using the deadline and page count I just gave you, check how many days are left "
+            "and calculate how many pages per day I need to study.",
+            session_id=test_session_id,
+        )
+        print_execution_trace(turn2)
+
+        saved_history = get_session_messages(test_session_id)
+        print(f"\n[SQLITE CHECK] Total messages saved in session '{test_session_id}': {len(saved_history)}")
+
+        # Clean up temporary test session
+        delete_session(test_session_id)
+        print("[CLEANUP] Temporary test session removed.")
+
     except Exception as exc:
-        logger.error("Main agent failed: %s", exc)
+        logger.error("Memory-enabled agent test failed: %s", exc)
         sys.exit(1)
