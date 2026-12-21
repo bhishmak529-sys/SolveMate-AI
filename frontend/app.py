@@ -1,10 +1,6 @@
 """
-SolveMate AI — Level 2 Streamlit Frontend (Sessions & Consent-Based Memory).
-
-Connects to the local FastAPI backend over HTTP/JSON to provide:
-1. AI Chat with persistent SQLite sessions and transparent tool execution steps.
-2. Structured Task Planner with quality-check warnings.
-3. Consent-Based Memory Management (add, view, and delete preferences).
+SolveMate AI — Level 2 Complete Streamlit Frontend
+(Sessions, Consent-Based Memory, Web Search, and Document RAG).
 """
 
 import os
@@ -30,15 +26,16 @@ def call_backend(
     method: str,
     endpoint: str,
     payload: dict[str, Any] | None = None,
+    files: dict[str, Any] | None = None,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
 ) -> tuple[Any | None, str | None]:
-    """Send an HTTP request (GET, POST, DELETE) to FastAPI with safe error handling."""
     url = f"{BACKEND_URL}{endpoint}"
     try:
         response = requests.request(
             method=method.upper(),
             url=url,
             json=payload,
+            files=files,
             timeout=timeout,
         )
         response.raise_for_status()
@@ -60,7 +57,6 @@ def call_backend(
 
 
 def init_session_state() -> None:
-    """Initialize required Streamlit session_state keys once."""
     if "active_session_id" not in st.session_state:
         st.session_state.active_session_id = None
     if "messages" not in st.session_state:
@@ -68,7 +64,6 @@ def init_session_state() -> None:
 
 
 def load_session_into_chat(session_id: str) -> str | None:
-    """Fetch persisted messages for a session from SQLite via FastAPI."""
     data, error = call_backend("GET", f"/api/sessions/{session_id}/messages?limit=50", timeout=15)
     if error:
         return error
@@ -86,7 +81,6 @@ def load_session_into_chat(session_id: str) -> str | None:
 
 
 def start_new_chat() -> None:
-    """Reset the active chat state so the next message starts a fresh session."""
     st.session_state.active_session_id = None
     st.session_state.messages = []
 
@@ -95,7 +89,6 @@ def start_new_chat() -> None:
 
 
 def render_execution_steps(steps: list[dict[str, Any]]) -> None:
-    """Display tool calls and tool outputs transparently inside an expander."""
     if not steps:
         return
 
@@ -114,7 +107,6 @@ def render_execution_steps(steps: list[dict[str, Any]]) -> None:
 
 
 def render_sidebar() -> str:
-    """Render navigation, persistent chat sessions, and backend health in the sidebar."""
     with st.sidebar:
         st.title("SolveMate AI")
         st.caption("Think. Research. Plan. Execute. Verify.")
@@ -122,7 +114,7 @@ def render_sidebar() -> str:
 
         page = st.radio(
             "Navigation",
-            options=["AI Chat", "Task Planner", "Memory Management"],
+            options=["AI Chat", "Task Planner", "Documents (RAG)", "Memory Management"],
         )
 
         st.divider()
@@ -182,22 +174,17 @@ def render_sidebar() -> str:
                         st.rerun()
 
         st.divider()
-        st.caption("Level 2 active: Persistent SQLite Sessions & Consent-Based Memory.")
+        st.caption("Level 2 active: Sessions, Memory, Web Search & Document RAG.")
 
     return page
 
 
 def render_chat_page() -> None:
-    """Render the memory-enabled chat interface backed by POST /api/chat."""
     st.header("AI Chat")
     if st.session_state.active_session_id:
-        st.caption(
-            f"Active Session: `{st.session_state.active_session_id}` (Saved locally in SQLite)"
-        )
+        st.caption(f"Active Session: `{st.session_state.active_session_id}` (Saved in SQLite)")
     else:
-        st.caption(
-            "New conversation — your chat will be saved automatically in SQLite when you send a message."
-        )
+        st.caption("New conversation — saved automatically in SQLite when you send a message.")
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
@@ -206,7 +193,7 @@ def render_chat_page() -> None:
                 render_execution_steps(msg.get("steps", []))
 
     user_prompt = st.chat_input(
-        "Describe your problem (max 2000 characters)...",
+        "Ask anything (math, deadlines, web search, or questions about uploaded PDFs)...",
         max_chars=2000,
     )
 
@@ -229,31 +216,24 @@ def render_chat_page() -> None:
                     {"role": "assistant", "content": f"Error: {error}", "steps": []}
                 )
             elif data:
-                returned_sid = data.get("session_id")
-                answer = data.get("answer", "No response returned.")
-                steps = data.get("steps", [])
-
-                st.session_state.active_session_id = returned_sid
+                st.session_state.active_session_id = data.get("session_id")
                 st.session_state.messages.append(
-                    {"role": "assistant", "content": answer, "steps": steps}
+                    {
+                        "role": "assistant",
+                        "content": data.get("answer", "No response returned."),
+                        "steps": data.get("steps", []),
+                    }
                 )
                 st.rerun()
 
 
 def render_planner_page() -> None:
-    """Render the structured problem planner backed by POST /api/plan."""
     st.header("Task Planner")
-    st.caption(
-        "Note: Steps shown here are proposed actions only. "
-        "External task automation comes in Level 3."
-    )
+    st.caption("Steps shown here are proposed actions only.")
 
     problem_text = st.text_area(
         "Describe your problem in detail:",
-        placeholder=(
-            "Example: I have college exams in 3 weeks with 4 tough subjects "
-            "and I keep getting distracted by my phone."
-        ),
+        placeholder="Example: I have exams in 3 weeks with 4 tough subjects...",
         height=140,
         max_chars=2000,
     )
@@ -267,12 +247,8 @@ def render_planner_page() -> None:
         with st.spinner("Analyzing problem and creating a structured plan..."):
             data, error = call_backend("POST", "/api/plan", payload={"message": cleaned})
 
-        if error:
-            st.error(error)
-            return
-
-        if not data:
-            st.error("Empty response from backend.")
+        if error or not data:
+            st.error(error or "Empty response from backend.")
             return
 
         plan = data.get("plan", {})
@@ -283,8 +259,7 @@ def render_planner_page() -> None:
         st.markdown(f"**Summary:** {plan.get('problem_summary', '')}")
 
         st.subheader("Proposed Action Steps")
-        action_steps = plan.get("action_steps", [])
-        for idx, step in enumerate(action_steps, start=1):
+        for idx, step in enumerate(plan.get("action_steps", []), start=1):
             st.markdown(f"{idx}. {step}")
 
         questions = plan.get("clarification_questions", [])
@@ -294,21 +269,80 @@ def render_planner_page() -> None:
                 st.markdown(f"{idx}. {question}")
 
         if quality_issues:
-            st.warning(
-                "Quality Check Warnings:\n"
-                + "\n".join(f"- {item}" for item in quality_issues)
-            )
+            st.warning("Quality Check Warnings:\n" + "\n".join(f"- {item}" for item in quality_issues))
         else:
             st.success("Quality Check Passed: action steps and questions are properly separated.")
 
 
-def render_memory_page() -> None:
-    """Render the consent-based user memory management page."""
-    st.header("Memory Management")
-    st.caption(
-        "Preferences saved here are stored locally in SQLite ONLY with your explicit consent "
-        "and are shared with SolveMate AI during chats. You can delete any item anytime."
+def render_documents_page() -> None:
+    st.header("Documents (RAG)")
+    st.caption("Upload PDF, TXT, or Markdown files. Ask questions about them in AI Chat.")
+
+    uploaded_file = st.file_uploader(
+        "Choose a document (max 10 MB)",
+        type=["pdf", "txt", "md"],
     )
+
+    if uploaded_file is not None:
+        if st.button("Upload & Index Document", type="primary"):
+            with st.spinner(f"Indexing {uploaded_file.name} with local Ollama embeddings..."):
+                files_payload = {
+                    "file": (
+                        uploaded_file.name,
+                        uploaded_file.getvalue(),
+                        uploaded_file.type or "application/octet-stream",
+                    )
+                }
+                data, err = call_backend(
+                    "POST",
+                    "/api/documents/upload",
+                    files=files_payload,
+                    timeout=180,
+                )
+            if err:
+                st.error(err)
+            elif data:
+                st.success(
+                    f"Indexed `{data.get('filename')}` "
+                    f"({data.get('page_count')} page(s), {data.get('chunk_count')} chunk(s))."
+                )
+                st.rerun()
+
+    st.divider()
+    st.subheader("Indexed Documents")
+
+    docs, docs_err = call_backend("GET", "/api/documents", timeout=15)
+    if docs_err:
+        st.error(docs_err)
+        return
+
+    if not docs:
+        st.info("No documents uploaded yet.")
+        return
+
+    for doc in docs:
+        doc_id = doc.get("id")
+        with st.container(border=True):
+            info_col, btn_col = st.columns([5, 1])
+            with info_col:
+                st.markdown(f"**`{doc.get('filename', '')}`**")
+                st.caption(
+                    f"Pages: {doc.get('page_count', 0)} | "
+                    f"Chunks: {doc.get('chunk_count', 0)} | "
+                    f"Added: {doc.get('created_at', '')}"
+                )
+            with btn_col:
+                if st.button("Delete", key=f"del_doc_{doc_id}", width="stretch"):
+                    _, del_err = call_backend("DELETE", f"/api/documents/{doc_id}", timeout=15)
+                    if del_err:
+                        st.error(del_err)
+                    else:
+                        st.rerun()
+
+
+def render_memory_page() -> None:
+    st.header("Memory Management")
+    st.caption("Stored locally in SQLite only with your explicit consent.")
 
     st.subheader("Add or Update a Preference")
     with st.form("add_memory_form", clear_on_submit=True):
@@ -316,14 +350,11 @@ def render_memory_page() -> None:
         with col1:
             memory_key = st.text_input(
                 "Preference Key",
-                placeholder="e.g., preferred_style, preferred_language, study_goal",
+                placeholder="e.g., preferred_style, study_goal",
                 max_chars=100,
             )
         with col2:
-            category = st.selectbox(
-                "Category",
-                options=["preference", "goal", "workflow", "general"],
-            )
+            category = st.selectbox("Category", options=["preference", "goal", "workflow", "general"])
 
         memory_value = st.text_area(
             "What should SolveMate AI remember?",
@@ -337,8 +368,7 @@ def render_memory_page() -> None:
             value=False,
         )
 
-        submitted = st.form_submit_button("Save Preference", type="primary")
-        if submitted:
+        if st.form_submit_button("Save Preference", type="primary"):
             if not memory_key.strip() or not memory_value.strip():
                 st.warning("Both Preference Key and Value are required.")
             elif not consent_given:
@@ -370,7 +400,7 @@ def render_memory_page() -> None:
         return
 
     if not memories:
-        st.info("No saved memories yet. Add one above when you want SolveMate AI to remember a preference.")
+        st.info("No saved memories yet.")
         return
 
     for item in memories:
@@ -393,7 +423,6 @@ def render_memory_page() -> None:
 
 
 def main() -> None:
-    """Main Streamlit app entrypoint."""
     init_session_state()
     active_page = render_sidebar()
 
@@ -401,6 +430,8 @@ def main() -> None:
         render_chat_page()
     elif active_page == "Task Planner":
         render_planner_page()
+    elif active_page == "Documents (RAG)":
+        render_documents_page()
     else:
         render_memory_page()
 

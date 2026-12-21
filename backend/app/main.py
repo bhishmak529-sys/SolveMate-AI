@@ -1,12 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 2 — Memory & Sessions).
-
-Exposes REST API endpoints for:
-- System health checks
-- Structured problem planning
-- Memory-enabled tool-calling agent chat
-- Chat session history management
-- Consent-based user memory management
+FastAPI Backend Entry Point for SolveMate AI (Level 2 Complete).
 """
 
 import logging
@@ -14,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 
 from backend.app.agents.main_agent import run_agent_query
@@ -29,8 +22,15 @@ from backend.app.memory.database import (
     list_user_memories,
     save_user_memory,
 )
+from backend.app.rag.pdf_rag import (
+    delete_document,
+    ingest_document_bytes,
+    init_rag_db,
+    list_documents,
+)
 
 settings = get_settings()
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -41,8 +41,8 @@ logger = logging.getLogger("solvemate.api")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Initialize required local resources cleanly when FastAPI starts."""
     init_db()
+    init_rag_db()
     logger.info("SolveMate AI backend startup complete.")
     yield
 
@@ -50,7 +50,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.2.0",
+    version="0.3.0",
     lifespan=lifespan,
 )
 
@@ -59,42 +59,15 @@ app = FastAPI(
 
 
 class ProblemRequest(BaseModel):
-    """Input payload for structured problem planning."""
-
-    message: str = Field(
-        ...,
-        min_length=1,
-        max_length=2000,
-        description="User's problem in natural language.",
-        examples=[
-            "I have exams in 3 weeks with 4 tough subjects and I keep getting distracted by my phone."
-        ],
-    )
+    message: str = Field(..., min_length=1, max_length=2000)
 
 
 class ChatRequest(BaseModel):
-    """Input payload for memory-enabled chat."""
-
-    message: str = Field(
-        ...,
-        min_length=1,
-        max_length=2000,
-        description="User's message in natural language.",
-        examples=[
-            "Remember for this chat: my exam is on 2027-01-10 and I have 120 pages left."
-        ],
-    )
-    session_id: str | None = Field(
-        default=None,
-        max_length=100,
-        description="Optional session ID to continue an existing conversation. Auto-generated if omitted.",
-        examples=["study-session-1"],
-    )
+    message: str = Field(..., min_length=1, max_length=2000)
+    session_id: str | None = Field(default=None, max_length=100)
 
 
 class HealthResponse(BaseModel):
-    """Status payload returned by /health."""
-
     status: str
     app_name: str
     environment: str
@@ -103,31 +76,23 @@ class HealthResponse(BaseModel):
 
 
 class PlanResponse(BaseModel):
-    """Structured plan plus basic quality verification results."""
-
     plan: ProblemPlan
     quality_issues: list[str]
 
 
 class ExecutionStep(BaseModel):
-    """Single tool call or tool result recorded during an agent run."""
-
     step_type: Literal["tool_call", "tool_result"]
     tool_name: str
     detail: str
 
 
 class ChatResponse(BaseModel):
-    """Final agent answer, active session ID, and transparent execution trace."""
-
     session_id: str
     answer: str
     steps: list[ExecutionStep]
 
 
 class SessionSummary(BaseModel):
-    """Metadata for a stored chat session."""
-
     session_id: str
     title: str
     created_at: str
@@ -135,8 +100,6 @@ class SessionSummary(BaseModel):
 
 
 class StoredMessage(BaseModel):
-    """Single persisted message inside a chat session."""
-
     id: int
     session_id: str
     role: Literal["user", "assistant"]
@@ -146,38 +109,13 @@ class StoredMessage(BaseModel):
 
 
 class MemoryCreateRequest(BaseModel):
-    """Payload to store a user preference with explicit consent."""
-
-    memory_key: str = Field(
-        ...,
-        min_length=1,
-        max_length=100,
-        description="Short identifier (e.g., preferred_style, user_role).",
-        examples=["preferred_style"],
-    )
-    memory_value: str = Field(
-        ...,
-        min_length=1,
-        max_length=500,
-        description="Preference or context value to remember.",
-        examples=["Keep answers concise with numbered steps."],
-    )
-    category: str = Field(
-        default="preference",
-        max_length=50,
-        description="Category label (preference, goal, workflow, general).",
-        examples=["preference"],
-    )
-    consent_given: bool = Field(
-        default=False,
-        description="Must be explicitly true to allow saving this memory.",
-        examples=[True],
-    )
+    memory_key: str = Field(..., min_length=1, max_length=100)
+    memory_value: str = Field(..., min_length=1, max_length=500)
+    category: str = Field(default="preference", max_length=50)
+    consent_given: bool = Field(default=False)
 
 
 class MemoryItem(BaseModel):
-    """Stored consent-based user memory record."""
-
     id: int
     memory_key: str
     memory_value: str
@@ -187,9 +125,15 @@ class MemoryItem(BaseModel):
     updated_at: str
 
 
-class DeleteResponse(BaseModel):
-    """Confirmation payload for delete endpoints."""
+class DocumentItem(BaseModel):
+    id: int
+    filename: str
+    page_count: int
+    chunk_count: int
+    created_at: str
 
+
+class DeleteResponse(BaseModel):
     deleted: bool
     message: str
 
@@ -199,7 +143,6 @@ class DeleteResponse(BaseModel):
 
 @app.get("/health", response_model=HealthResponse, tags=["System"])
 def health_check() -> HealthResponse:
-    """Verify the API server is running and show non-sensitive runtime config."""
     return HealthResponse(
         status="ok",
         app_name=settings.app_name,
@@ -214,7 +157,6 @@ def health_check() -> HealthResponse:
 
 @app.post("/api/plan", response_model=PlanResponse, tags=["Agent"])
 def create_plan(request: ProblemRequest) -> PlanResponse:
-    """Analyze a problem and return a structured ProblemPlan with quality checks."""
     cleaned_message = request.message.strip()
     if not cleaned_message:
         raise HTTPException(status_code=400, detail="Message cannot be blank or whitespace only.")
@@ -235,7 +177,6 @@ def create_plan(request: ProblemRequest) -> PlanResponse:
 
 @app.post("/api/chat", response_model=ChatResponse, tags=["Agent"])
 def chat_with_agent(request: ChatRequest) -> ChatResponse:
-    """Send a message to SolveMate AI's memory-enabled agent and persist the turn."""
     cleaned_message = request.message.strip()
     if not cleaned_message:
         raise HTTPException(status_code=400, detail="Message cannot be blank or whitespace only.")
@@ -269,9 +210,7 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
 
 @app.get("/api/sessions", response_model=list[SessionSummary], tags=["Sessions"])
 def get_all_sessions() -> list[SessionSummary]:
-    """List all saved chat sessions ordered by most recently updated."""
-    sessions = list_sessions()
-    return [SessionSummary(**item) for item in sessions]
+    return [SessionSummary(**item) for item in list_sessions()]
 
 
 @app.get(
@@ -283,7 +222,6 @@ def get_messages_for_session(
     session_id: str,
     limit: int = Query(default=50, ge=1, le=100),
 ) -> list[StoredMessage]:
-    """Retrieve stored messages for a specific chat session."""
     cleaned_id = session_id.strip()
     if not cleaned_id:
         raise HTTPException(status_code=400, detail="session_id cannot be empty.")
@@ -304,7 +242,6 @@ def get_messages_for_session(
 
 @app.delete("/api/sessions/{session_id}", response_model=DeleteResponse, tags=["Sessions"])
 def remove_session(session_id: str) -> DeleteResponse:
-    """Delete a chat session and all of its stored messages."""
     deleted = delete_session(session_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -316,14 +253,11 @@ def remove_session(session_id: str) -> DeleteResponse:
 
 @app.get("/api/memories", response_model=list[MemoryItem], tags=["Memory"])
 def get_all_memories() -> list[MemoryItem]:
-    """List all consent-based user memories."""
-    memories = list_user_memories()
-    return [MemoryItem(**item) for item in memories]
+    return [MemoryItem(**item) for item in list_user_memories()]
 
 
 @app.post("/api/memories", response_model=MemoryItem, status_code=201, tags=["Memory"])
 def add_or_update_memory(request: MemoryCreateRequest) -> MemoryItem:
-    """Save or update a user memory ONLY when explicit consent_given is true."""
     try:
         saved = save_user_memory(
             memory_key=request.memory_key,
@@ -338,8 +272,45 @@ def add_or_update_memory(request: MemoryCreateRequest) -> MemoryItem:
 
 @app.delete("/api/memories/{memory_id}", response_model=DeleteResponse, tags=["Memory"])
 def remove_memory(memory_id: int) -> DeleteResponse:
-    """Delete a stored user memory by its numeric ID."""
     deleted = delete_user_memory(memory_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Memory item not found.")
     return DeleteResponse(deleted=True, message=f"Memory ID {memory_id} deleted.")
+
+
+# --- Document RAG Endpoints ---
+
+
+@app.get("/api/documents", response_model=list[DocumentItem], tags=["Documents"])
+def get_all_documents() -> list[DocumentItem]:
+    return [DocumentItem(**doc) for doc in list_documents()]
+
+
+@app.post("/api/documents/upload", response_model=DocumentItem, status_code=201, tags=["Documents"])
+def upload_document(file: UploadFile = File(...)) -> DocumentItem:
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(status_code=400, detail="Filename is required.")
+
+    file_bytes = file.file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File exceeds 10 MB size limit.")
+
+    try:
+        doc = ingest_document_bytes(filename, file_bytes)
+        return DocumentItem(**doc)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("Error while ingesting document")
+        raise HTTPException(status_code=500, detail="Failed to process document.") from None
+
+
+@app.delete("/api/documents/{doc_id}", response_model=DeleteResponse, tags=["Documents"])
+def remove_document(doc_id: int) -> DeleteResponse:
+    deleted = delete_document(doc_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return DeleteResponse(deleted=True, message=f"Document ID {doc_id} deleted.")
