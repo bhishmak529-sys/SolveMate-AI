@@ -1,5 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model & Auto-Routing).
+FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model & Python Sandbox).
 """
 
 import logging
@@ -41,6 +41,7 @@ from backend.app.rag.pdf_rag import (
     init_rag_db,
     list_documents,
 )
+from backend.app.tools.code_sandbox import execute_python_sandbox
 
 settings = get_settings()
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -64,7 +65,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.5.0",
+    version="0.6.0",
     lifespan=lifespan,
 )
 
@@ -87,6 +88,17 @@ class ChatRequest(BaseModel):
 class WorkflowRequest(BaseModel):
     goal: str = Field(..., min_length=1, max_length=2000)
     use_web_search: bool = Field(default=False)
+
+
+class SandboxRequest(BaseModel):
+    code: str = Field(..., min_length=1, max_length=4000)
+
+
+class SandboxResponse(BaseModel):
+    success: bool
+    stdout: str
+    stderr: str
+    error: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -219,6 +231,15 @@ def health_check() -> HealthResponse:
 @app.get("/api/models", tags=["System"])
 def get_available_models() -> dict[str, Any]:
     return list_available_providers()
+
+
+# --- Code Sandbox Endpoint ---
+
+
+@app.post("/api/sandbox/run", response_model=SandboxResponse, tags=["Sandbox"])
+def run_sandbox_code(request: SandboxRequest) -> SandboxResponse:
+    result = execute_python_sandbox(request.code)
+    return SandboxResponse(**result)
 
 
 # --- Agent & Workflow Endpoints ---
