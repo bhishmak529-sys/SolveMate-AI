@@ -1,5 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 5 — SSE Streaming + Manual Vision Switch).
+FastAPI Backend Entry Point for SolveMate AI (Level 5 — Vision + Voice Command Mode).
 """
 
 import json
@@ -8,8 +8,9 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
+import requests
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.app.agents.main_agent import run_agent_query, stream_agent_query
@@ -29,10 +30,10 @@ from backend.app.automation.task_executor import (
 from backend.app.core.config import get_settings
 from backend.app.core.llm_factory import (
     DEFAULT_GEMINI_MODELS,
+    DEFAULT_GROQ_MODELS,
     get_gemini_api_key,
     get_groq_api_key,
     has_gemini_api_key,
-    list_available_providers,
 )
 from backend.app.memory.database import (
     delete_session,
@@ -54,7 +55,13 @@ from backend.app.tools.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
     analyze_image_bytes,
-    list_ollama_vision_models,
+    get_ollama_model_lists,
+)
+from backend.app.tools.voice import (
+    MAX_AUDIO_BYTES,
+    get_voice_capabilities,
+    synthesize_speech_bytes,
+    transcribe_audio_bytes,
 )
 
 settings = get_settings()
@@ -72,8 +79,24 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _is_transient_provider_error(exc: Exception) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "503",
+            "unavailable",
+            "high demand",
+            "overloaded",
+            "resource_exhausted",
+            "429",
+            "deadline_exceeded",
+        )
+    )
+
+
 def _format_provider_error(exc: Exception, fallback_hint: str) -> str:
-    """Return a clean, key-scrubbed error summary for UI display."""
+    """Return a concise, API-key-scrubbed error summary for UI display."""
     raw = " ".join(str(exc).split())
     for secret in (get_gemini_api_key(), get_groq_api_key()):
         if secret:
@@ -83,6 +106,19 @@ def _format_provider_error(exc: Exception, fallback_hint: str) -> str:
     if raw:
         return f"{type(exc).__name__}: {raw} | {fallback_hint}"
     return f"{type(exc).__name__} | {fallback_hint}"
+
+
+def _build_models_payload(ollama_info: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "default_provider": "ollama",
+        "default_model": settings.ollama_model,
+        "ollama_models": ollama_info["chat_models"],
+        "ollama_online": ollama_info["ollama_online"],
+        "groq_configured": bool(get_groq_api_key()),
+        "groq_models": DEFAULT_GROQ_MODELS,
+        "gemini_configured": has_gemini_api_key(),
+        "gemini_models": DEFAULT_GEMINI_MODELS,
+    }
 
 
 @asynccontextmanager
@@ -97,7 +133,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.8.3",
+    version="0.9.0",
     lifespan=lifespan,
 )
 
@@ -139,6 +175,19 @@ class VisionResponse(BaseModel):
     mime_type: str
     filename: str
     answer: str
+
+
+class VoiceTranscribeResponse(BaseModel):
+    provider_used: str
+    model_used: str
+    text: str
+    language: str
+
+
+class VoiceSpeakRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    provider: Literal["edge", "offline"] = Field(default="edge")
+    voice: str | None = Field(default=None, max_length=100)
 
 
 class HealthResponse(BaseModel):
@@ -270,31 +319,42 @@ def health_check() -> HealthResponse:
 
 @app.get("/api/models", tags=["System"])
 def get_available_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
-    return list_available_providers(force_refresh=refresh)
+    ollama_info = get_ollama_model_lists(force_refresh=refresh, deep_probe=False)
+    return _build_models_payload(ollama_info)
 
 
 @app.get("/api/vision/models", tags=["Vision"])
 def get_vision_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
+    ollama_info = get_ollama_model_lists(force_refresh=refresh, deep_probe=refresh)
     return {
-        "ollama_vision_models": list_ollama_vision_models(force_refresh=refresh),
+        "ollama_vision_models": ollama_info["vision_models"],
+        "ollama_online": ollama_info["ollama_online"],
         "gemini_configured": has_gemini_api_key(),
         "gemini_models": DEFAULT_GEMINI_MODELS,
     }
 
 
+@app.get("/api/voice/status", tags=["Voice"])
+def get_voice_status() -> dict[str, Any]:
+    return get_voice_capabilities()
+
+
 @app.get("/api/snapshot", tags=["System"])
 def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[str, Any]:
+    ollama_info = get_ollama_model_lists(force_refresh=refresh_models, deep_probe=False)
     return {
         "health": {
             "status": "ok",
             "app_name": settings.app_name,
             "environment": settings.app_env,
             "model": settings.ollama_model,
-            "ollama_base_url": settings.ollama_base_url,
+            "ollama_base_url": ollama_info["ollama_base_url"],
         },
-        "models": list_available_providers(force_refresh=refresh_models),
-        "vision_models": list_ollama_vision_models(force_refresh=refresh_models),
+        "models": _build_models_payload(ollama_info),
+        "vision_models": ollama_info["vision_models"],
         "vision_gemini_ready": has_gemini_api_key(),
+        "voice": get_voice_capabilities(),
+        "ollama_online": ollama_info["ollama_online"],
         "sessions": list_sessions(),
         "tasks": list_tasks(),
         "documents": list_documents(),
@@ -310,6 +370,89 @@ def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[
             for item in list_checklists()
         ],
     }
+
+
+# --- Voice Endpoints (Step 30: STT + TTS) ---
+
+
+@app.post("/api/voice/transcribe", response_model=VoiceTranscribeResponse, tags=["Voice"])
+def transcribe_voice_audio(
+    file: UploadFile = File(...),
+    provider: Literal["groq", "offline"] = Form(default="groq"),
+    model_name: str | None = Form(default=None),
+    language: str | None = Form(default="auto"),
+) -> VoiceTranscribeResponse:
+    filename = (file.filename or "recording.wav").strip()
+    audio_bytes = file.file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded audio is empty.")
+    if len(audio_bytes) > MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=400, detail="Audio file exceeds 15 MB size limit.")
+
+    try:
+        result = transcribe_audio_bytes(
+            audio_bytes=audio_bytes,
+            filename=filename,
+            provider=provider,
+            model_name=(model_name or "").strip() or None,
+            language=(language or "auto").strip(),
+        )
+        return VoiceTranscribeResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Voice transcription timed out. Internet connection check karein aur dubara try karein.",
+        ) from None
+    except requests.exceptions.HTTPError as exc:
+        hint = "GROQ_API_KEY aur internet check karein."
+        raise HTTPException(
+            status_code=502,
+            detail=f"Groq Whisper error — {_format_provider_error(exc, hint)}",
+        ) from None
+    except Exception as exc:
+        logger.exception("Error while running /api/voice/transcribe")
+        hint = "Audio recording dubara try karein ya provider switch karein."
+        raise HTTPException(
+            status_code=500,
+            detail=f"Transcription failed — {_format_provider_error(exc, hint)}",
+        ) from None
+
+
+@app.post("/api/voice/speak", tags=["Voice"])
+def speak_text_audio(request: VoiceSpeakRequest) -> Response:
+    cleaned = request.text.strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Text cannot be empty.")
+
+    try:
+        result = synthesize_speech_bytes(
+            text=cleaned,
+            provider=request.provider,
+            voice=(request.voice or "").strip() or None,
+        )
+        return Response(
+            content=result["audio_bytes"],
+            media_type=result["mime_type"],
+            headers={
+                "X-Voice-Provider": result["provider_used"],
+                "X-Voice-Used": result["voice_used"],
+            },
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Error while running /api/voice/speak")
+        hint = (
+            "Internet check karein ya Offline Windows Voice select karein."
+            if request.provider == "edge"
+            else "Windows Speech engine check karein ya Online Edge TTS select karein."
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Speech synthesis failed — {_format_provider_error(exc, hint)}",
+        ) from None
 
 
 # --- Vision Endpoint ---
@@ -340,10 +483,34 @@ def analyze_uploaded_image(
         return VisionResponse(**result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except requests.exceptions.ConnectionError:
+        raise HTTPException(
+            status_code=503,
+            detail="Ollama server se connect nahi hua. Check karein Ollama app open hai, ya Online (Gemini) select karein.",
+        ) from None
+    except requests.exceptions.Timeout:
+        raise HTTPException(
+            status_code=504,
+            detail="Ollama ne time limit ke andar jawab nahi diya (model load/CPU par slow ho sakta hai). Dubara try karein ya Online (Gemini) use karein.",
+        ) from None
+    except requests.exceptions.HTTPError as exc:
+        hint = "Ollama logs check karein ya model reload karein."
+        raise HTTPException(
+            status_code=502,
+            detail=f"Ollama HTTP error — {_format_provider_error(exc, hint)}",
+        ) from None
     except Exception as exc:
         logger.exception("Error while running /api/vision/analyze")
+        if provider == "gemini" and _is_transient_provider_error(exc):
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Google Gemini servers par abhi temporary high demand hai (503/429). "
+                    "15–30 second baad dubara try karein, ya Offline (Ollama) select karein."
+                ),
+            ) from None
         hint = (
-            "AI Studio mein API key restriction/verification check karein, ya Offline (Ollama) select karein."
+            "AI Studio API key/quota check karein ya gemini-3.5-flash-lite try karein."
             if provider == "gemini"
             else "Ollama running aur local vision model check karein, ya Online (Gemini) select karein."
         )
@@ -417,6 +584,11 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Error while running /api/chat")
+        if _is_transient_provider_error(exc):
+            raise HTTPException(
+                status_code=503,
+                detail="Selected cloud model par abhi high demand hai (503/429). Thodi der baad try karein ya doosra model choose karein.",
+            ) from None
         hint = "Selected provider ki API key/status check karein."
         raise HTTPException(
             status_code=500,
@@ -458,11 +630,22 @@ def chat_with_agent_stream(request: ChatRequest) -> StreamingResponse:
             yield _format_sse("error", {"detail": str(exc)})
         except Exception as exc:
             logger.exception("Error while running /api/chat/stream")
-            hint = "Selected provider ki API key/status check karein ya uvicorn logs dekhein."
-            yield _format_sse(
-                "error",
-                {"detail": f"Agent stream failed — {_format_provider_error(exc, hint)}"},
-            )
+            if _is_transient_provider_error(exc):
+                yield _format_sse(
+                    "error",
+                    {
+                        "detail": (
+                            "Selected cloud model par abhi temporary high demand hai (503/429). "
+                            "15–30 second baad try karein ya doosra model select karein."
+                        )
+                    },
+                )
+            else:
+                hint = "Selected provider ki API key/status check karein ya uvicorn logs dekhein."
+                yield _format_sse(
+                    "error",
+                    {"detail": f"Agent stream failed — {_format_provider_error(exc, hint)}"},
+                )
 
     return StreamingResponse(
         event_generator(),

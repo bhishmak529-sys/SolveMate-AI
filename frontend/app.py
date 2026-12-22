@@ -1,10 +1,10 @@
 """
-SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Manual Vision Switch).
+SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Vision + Voice Command Mode).
 Features:
 - Real-time word-by-word SSE streaming + live tool status trace in AI Chat
+- Voice Command Mode (Mic Speech-to-Text via Groq/Offline + Listen Audio via Edge/Windows TTS)
 - Vision Studio with direct Offline (Ollama) / Online (Gemini) switch
-- Instant Command Bar with 1-click prompt launchers
-- Elevated Bento Box Cards + Live Engine Stack matrix + /api/snapshot cache
+- Instant Command Bar + Elevated Bento Box Cards + /api/snapshot cache
 """
 
 import json
@@ -87,6 +87,40 @@ def call_backend(
         return None, f"Unexpected network error: {exc}"
 
 
+def call_backend_bytes(
+    method: str,
+    endpoint: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = 45,
+) -> tuple[bytes | None, str, str | None]:
+    """Call backend endpoint that returns binary audio bytes (e.g., /api/voice/speak)."""
+    url = f"{BACKEND_URL}{endpoint}"
+    try:
+        response = get_http_session().request(
+            method=method.upper(),
+            url=url,
+            json=payload,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        mime = response.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
+        return response.content, mime, None
+    except requests.exceptions.ConnectionError:
+        return None, "", "Cannot connect to FastAPI backend. Start uvicorn on port 8000."
+    except requests.exceptions.Timeout:
+        return None, "", f"Voice request timed out after {timeout}s."
+    except requests.exceptions.HTTPError as exc:
+        detail = "Backend returned an error."
+        if exc.response is not None:
+            try:
+                detail = str(exc.response.json().get("detail", detail))
+            except ValueError:
+                pass
+        return None, "", detail
+    except requests.exceptions.RequestException as exc:
+        return None, "", f"Unexpected network error: {exc}"
+
+
 def stream_chat_sse(payload: dict[str, Any]):
     """Yield (event_name, json_data) tuples from POST /api/chat/stream."""
     url = f"{BACKEND_URL}/api/chat/stream"
@@ -134,9 +168,28 @@ DEFAULT_MODELS_INFO: dict[str, Any] = {
     "default_model": "qwen3:4b",
     "ollama_models": ["qwen3:4b"],
     "groq_configured": False,
-    "groq_models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+    "groq_models": ["openai/gpt-oss-120b", "openai/gpt-oss-20b"],
     "gemini_configured": False,
     "gemini_models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
+}
+
+DEFAULT_VOICE_INFO: dict[str, Any] = {
+    "stt": {
+        "groq_ready": False,
+        "groq_models": ["whisper-large-v3-turbo", "whisper-large-v3"],
+        "offline_ready": False,
+    },
+    "tts": {
+        "edge_ready": False,
+        "edge_voices": {
+            "en-IN-NeerjaNeural": "Indian English (Neerja · Female)",
+            "en-IN-PrabhatNeural": "Indian English (Prabhat · Male)",
+            "hi-IN-SwaraNeural": "Hindi (Swara · Female)",
+            "hi-IN-MadhurNeural": "Hindi (Madhur · Male)",
+        },
+        "offline_ready": True,
+        "offline_engine": "windows-sapi5",
+    },
 }
 
 
@@ -151,6 +204,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
             "models": DEFAULT_MODELS_INFO,
             "vision_models": [],
             "vision_gemini_ready": False,
+            "voice": DEFAULT_VOICE_INFO,
             "sessions": [],
             "tasks": [],
             "documents": [],
@@ -164,6 +218,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
         "models": data.get("models") or DEFAULT_MODELS_INFO,
         "vision_models": data.get("vision_models") or [],
         "vision_gemini_ready": bool(data.get("vision_gemini_ready", False)),
+        "voice": data.get("voice") or DEFAULT_VOICE_INFO,
         "sessions": data.get("sessions") or [],
         "tasks": data.get("tasks") or [],
         "documents": data.get("documents") or [],
@@ -198,6 +253,13 @@ def init_session_state() -> None:
             "and explain the key findings or fix step by step."
         ),
         "vision_result": None,
+        "voice_stt_provider": "groq",
+        "voice_stt_language": "auto",
+        "voice_tts_provider": "edge",
+        "voice_tts_voice": "en-IN-NeerjaNeural",
+        "voice_auto_speak": False,
+        "voice_audio_nonce": 0,
+        "voice_last_audio": None,
         "sandbox_code": (
             "import statistics\n"
             "scores = [78, 84, 91, 88, 95, 82]\n"
@@ -219,6 +281,7 @@ def set_page_cb(page_name: str) -> None:
 def launch_prompt_in_chat_cb(prompt_text: str) -> None:
     st.session_state.active_session_id = None
     st.session_state.messages = []
+    st.session_state.voice_last_audio = None
     st.session_state.queued_prompt = prompt_text
     st.session_state.active_page = "AI Chat"
 
@@ -233,6 +296,7 @@ def load_session_into_chat(session_id: str) -> str | None:
         return error
 
     st.session_state.active_session_id = session_id
+    st.session_state.voice_last_audio = None
     st.session_state.messages = [
         {
             "role": msg.get("role", "assistant"),
@@ -255,6 +319,7 @@ def select_session_cb(session_id: str, go_to_chat: bool = False) -> None:
 def start_new_chat_cb() -> None:
     st.session_state.active_session_id = None
     st.session_state.messages = []
+    st.session_state.voice_last_audio = None
 
 
 def delete_active_chat_cb() -> None:
@@ -342,6 +407,33 @@ def build_chat_transcript_md(messages: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _synthesize_message_audio(msg_idx: int, text: str) -> str | None:
+    """Call /api/voice/speak and store playable audio for the chosen assistant message."""
+    tts_provider = st.session_state.voice_tts_provider
+    tts_voice = st.session_state.voice_tts_voice if tts_provider == "edge" else None
+
+    audio_bytes, mime, err = call_backend_bytes(
+        "POST",
+        "/api/voice/speak",
+        payload={
+            "text": text[:3500],
+            "provider": tts_provider,
+            "voice": tts_voice,
+        },
+        timeout=45,
+    )
+    if err or not audio_bytes:
+        return err or "Audio synthesis returned empty output."
+
+    st.session_state.voice_last_audio = {
+        "msg_idx": msg_idx,
+        "bytes": audio_bytes,
+        "mime": mime or "audio/mpeg",
+        "autoplay": True,
+    }
+    return None
+
+
 # --- Shared UI Helpers ---
 
 
@@ -378,12 +470,13 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
     with st.sidebar:
         render_brand_block()
 
-        vision_badge = f" ({vision_count}+G)" if (vision_count and gemini_ready) else (
-            f" ({vision_count})" if vision_count else (" (G)" if gemini_ready else "")
+        vision_badge = (
+            f" ({vision_count}+G)" if (vision_count and gemini_ready)
+            else (f" ({vision_count})" if vision_count else (" (G)" if gemini_ready else ""))
         )
         nav_items = [
             ("Command Center", "⌘  Command Center"),
-            ("AI Chat", "💬  AI Chat"),
+            ("AI Chat", "💬  AI Chat & Voice"),
             ("AI Workflow", "⚡  Workflow Studio"),
             ("Vision Studio", f"👁  Vision Studio{vision_badge}"),
             ("Python Sandbox", "🐍  Python Sandbox"),
@@ -420,8 +513,11 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
             key="selected_provider",
             format_func=lambda p: (
                 "Ollama (Local)" if p == "ollama"
-                else (f"Groq ({'Ready' if models_info.get('groq_configured') else 'Needs Key'})" if p == "groq"
-                      else f"Gemini ({'Ready' if models_info.get('gemini_configured') else 'Needs Key'})")
+                else (
+                    f"Groq ({'Ready' if models_info.get('groq_configured') else 'Needs Key'})"
+                    if p == "groq"
+                    else f"Gemini ({'Ready' if models_info.get('gemini_configured') else 'Needs Key'})"
+                )
             ),
             label_visibility="collapsed",
         )
@@ -430,9 +526,15 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
         if chosen_provider == "ollama":
             model_options = models_info.get("ollama_models") or ["qwen3:4b"]
         elif chosen_provider == "groq":
-            model_options = models_info.get("groq_models") or ["llama-3.3-70b-versatile"]
+            model_options = models_info.get("groq_models") or [
+                "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
+            ]
         else:
-            model_options = models_info.get("gemini_models") or ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+            model_options = models_info.get("gemini_models") or [
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+            ]
 
         if st.session_state.selected_model not in model_options:
             st.session_state.selected_model = model_options[0]
@@ -522,8 +624,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     active_model = f"{st.session_state.selected_provider}:{st.session_state.selected_model}"
     render_hero(
         "SolveMate Command Center",
-        "Local-first multi-model AI agent workspace with SSE Streaming, Vision Studio, RAG & Python Sandbox.",
-        chips=[active_model, "Level 5 · Vision", "Fast Cache ON"],
+        "Local-first multi-model AI agent workspace with SSE Streaming, Vision Studio, Voice Mode, RAG & Python Sandbox.",
+        chips=[active_model, "Level 5 · Vision + Voice", "Fast Cache ON"],
     )
 
     checklists = snapshot["checklists"]
@@ -533,6 +635,9 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     pending_tasks = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
     vision_models = snapshot.get("vision_models") or []
     gemini_ready = bool(snapshot.get("vision_gemini_ready") or snapshot["models"].get("gemini_configured"))
+    voice_info = snapshot.get("voice") or DEFAULT_VOICE_INFO
+    stt_ready = bool(voice_info.get("stt", {}).get("groq_ready") or voice_info.get("stt", {}).get("offline_ready"))
+    tts_ready = bool(voice_info.get("tts", {}).get("edge_ready") or voice_info.get("tts", {}).get("offline_ready"))
 
     render_kpi_grid(
         [
@@ -610,12 +715,12 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
             with st.container(key="bento_chat"):
                 render_bento_card_header(
                     "💬",
-                    "Multi-Model AI Chat",
-                    "Live SSE",
-                    "Switch Ollama, Groq, or Gemini live with token-by-token streaming, tools, web search & RAG.",
+                    "AI Chat & Voice Mode",
+                    "SSE + Mic",
+                    "Talk with mic or type across Ollama, Groq, or Gemini with live streaming & spoken replies.",
                 )
                 st.button(
-                    "Open AI Chat ->",
+                    "Open AI Chat & Voice ->",
                     type="primary",
                     width="stretch",
                     on_click=set_page_cb,
@@ -677,6 +782,10 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
             else ("Offline" if vision_models
                   else ("Gemini" if gemini_ready else "Setup"))
         )
+        voice_label = (
+            "STT + TTS" if (stt_ready and tts_ready)
+            else ("TTS Only" if tts_ready else "Setup")
+        )
 
         with st.container(key="bento_stack"):
             render_capability_matrix(
@@ -684,8 +793,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     ("Backend API", "Online" if is_online else "Offline", is_online),
                     ("SSE Stream", "Active" if is_online else "Offline", is_online),
                     ("Vision Reader", vision_label, vision_ready),
+                    ("Voice Mode", voice_label, stt_ready or tts_ready),
                     ("Hybrid RAG", f"{len(snapshot['documents'])} Docs", len(snapshot["documents"]) > 0),
-                    ("AST Sandbox", "Ready", is_online),
                     ("HITL Queue", f"{pending_tasks} Wait", pending_tasks == 0),
                 ]
             )
@@ -712,7 +821,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     st.divider()
 
 
-# --- Page 2: Advanced AI Chat (Live SSE Token Streaming) ---
+# --- Page 2: Advanced AI Chat + Voice Command Mode (Step 30) ---
 
 
 def _execute_chat_prompt(prompt_text: str) -> None:
@@ -808,33 +917,189 @@ def _execute_chat_prompt(prompt_text: str) -> None:
                 }
             )
         else:
-            answer_ph.markdown(streamed_text or "No response returned.")
+            final_text = streamed_text or "No response returned."
+            answer_ph.markdown(final_text)
             status_box.update(label=f"Ready ({meta_label})", state="complete", expanded=False)
             st.session_state.active_session_id = resolved_session_id
             st.session_state.messages.append(
                 {
                     "role": "assistant",
-                    "content": streamed_text or "No response returned.",
+                    "content": final_text,
                     "steps": steps,
                     "meta": meta_label,
                 }
             )
+            if st.session_state.voice_auto_speak and final_text:
+                new_idx = len(st.session_state.messages) - 1
+                tts_err = _synthesize_message_audio(new_idx, final_text)
+                if tts_err:
+                    st.session_state.ui_error = f"Auto-Speak error: {tts_err}"
             invalidate_workspace_cache()
             st.rerun()
 
 
-def render_chat_page() -> None:
+def _render_voice_command_panel(voice_info: dict[str, Any]) -> None:
+    stt_info = voice_info.get("stt", {})
+    tts_info = voice_info.get("tts", {})
+    groq_ready = bool(stt_info.get("groq_ready"))
+    offline_stt_ready = bool(stt_info.get("offline_ready"))
+    edge_ready = bool(tts_info.get("edge_ready"))
+    offline_tts_ready = bool(tts_info.get("offline_ready", True))
+    edge_voices: dict[str, str] = tts_info.get("edge_voices") or DEFAULT_VOICE_INFO["tts"]["edge_voices"]
+
+    # Smart defaults based on installed packages / keys
+    if st.session_state.voice_tts_provider == "edge" and not edge_ready and offline_tts_ready:
+        st.session_state.voice_tts_provider = "offline"
+
+    with st.expander("🎙 Voice Command Mode (Bolkar Sawaal Poochein & Jawab Sunein)", expanded=False):
+        col_mic, col_cfg = st.columns([3, 2], gap="large")
+
+        with col_mic:
+            st.caption("SPEECH-TO-TEXT (MIC INPUT)")
+            stt_options = ["groq", "offline"]
+            if st.session_state.voice_stt_provider not in stt_options:
+                st.session_state.voice_stt_provider = "groq"
+
+            chosen_stt = st.radio(
+                "STT Engine",
+                options=stt_options,
+                key="voice_stt_provider",
+                horizontal=True,
+                label_visibility="collapsed",
+                format_func=lambda p: (
+                    f"☁ Online · Groq Whisper ({'Ready' if groq_ready else 'Needs GROQ_API_KEY'})"
+                    if p == "groq"
+                    else f"💻 Offline · Local Whisper ({'Ready' if offline_stt_ready else 'Not Installed'})"
+                ),
+            )
+
+            lang_options = ["auto", "hi", "en"]
+            if st.session_state.voice_stt_language not in lang_options:
+                st.session_state.voice_stt_language = "auto"
+
+            chosen_lang = st.selectbox(
+                "Voice Language",
+                options=lang_options,
+                key="voice_stt_language",
+                format_func=lambda l: (
+                    "Auto Detect (Hindi + English)" if l == "auto"
+                    else ("Hindi (हिन्दी)" if l == "hi" else "English")
+                ),
+            )
+
+            mic_key = f"voice_mic_{st.session_state.voice_audio_nonce}"
+            audio_input_fn = getattr(st, "audio_input", None)
+            if callable(audio_input_fn):
+                recorded_audio = audio_input_fn("Click mic to record your question", key=mic_key)
+            else:
+                recorded_audio = st.file_uploader(
+                    "Upload voice clip (WAV/MP3/WebM)",
+                    type=["wav", "mp3", "webm", "ogg", "m4a"],
+                    key=mic_key,
+                )
+
+            stt_can_run = (chosen_stt == "groq" and groq_ready) or (
+                chosen_stt == "offline" and offline_stt_ready
+            )
+            if not stt_can_run:
+                if chosen_stt == "groq":
+                    st.warning("Groq Whisper ke liye `.env` mein `GROQ_API_KEY` set karein.")
+                else:
+                    st.info(
+                        "Offline Whisper install nahi hai (space bachane ke liye). "
+                        "Upar **Online · Groq Whisper** select karein."
+                    )
+
+            if st.button(
+                "🎙 Transcribe & Send to Chat",
+                type="primary",
+                width="stretch",
+                disabled=(recorded_audio is None or not stt_can_run),
+            ):
+                with st.spinner("Listening & transcribing voice..."):
+                    res, err = call_backend(
+                        "POST",
+                        "/api/voice/transcribe",
+                        data={
+                            "provider": chosen_stt,
+                            "language": chosen_lang,
+                        },
+                        files={
+                            "file": (
+                                getattr(recorded_audio, "name", None) or "recording.wav",
+                                recorded_audio.getvalue(),
+                                getattr(recorded_audio, "type", None) or "audio/wav",
+                            )
+                        },
+                        timeout=60,
+                    )
+                if err:
+                    st.error(err)
+                else:
+                    transcript = str((res or {}).get("text", "")).strip()
+                    if not transcript:
+                        st.warning("Aawaz clear nahi aayi — mic ke paas bolkar dubara record karein.")
+                    else:
+                        st.session_state.voice_audio_nonce += 1
+                        st.session_state.queued_prompt = transcript
+                        st.rerun()
+
+        with col_cfg:
+            st.caption("TEXT-TO-SPEECH (AI VOICE REPLY)")
+            tts_options = ["edge", "offline"]
+            if st.session_state.voice_tts_provider not in tts_options:
+                st.session_state.voice_tts_provider = "edge" if edge_ready else "offline"
+
+            chosen_tts = st.radio(
+                "TTS Engine",
+                options=tts_options,
+                key="voice_tts_provider",
+                horizontal=True,
+                label_visibility="collapsed",
+                format_func=lambda p: (
+                    f"☁ Online · Neural ({'Ready' if edge_ready else 'pip install edge-tts'})"
+                    if p == "edge"
+                    else f"💻 Offline · Windows ({'Ready' if offline_tts_ready else 'Unavailable'})"
+                ),
+            )
+
+            if chosen_tts == "edge":
+                voice_keys = list(edge_voices.keys())
+                if st.session_state.voice_tts_voice not in voice_keys:
+                    st.session_state.voice_tts_voice = voice_keys[0]
+                st.selectbox(
+                    "Neural Voice",
+                    options=voice_keys,
+                    key="voice_tts_voice",
+                    format_func=lambda v: edge_voices.get(v, v),
+                )
+            else:
+                st.caption("Windows built-in offline voice active (0 MB extra space).")
+
+            st.toggle(
+                "Auto-Speak AI Replies",
+                key="voice_auto_speak",
+                help="ON rakhne par har naye AI reply ka audio apne aap play ho jayega.",
+            )
+            st.caption("Tip: Kisi bhi AI reply ke neeche **🔊 Listen** click karke bhi sun sakte hain.")
+
+
+def render_chat_page(snapshot: dict[str, Any]) -> None:
     active_sid = st.session_state.active_session_id
+    voice_info = snapshot.get("voice") or DEFAULT_VOICE_INFO
+
     render_hero(
-        "AI Chat Studio",
-        f"Active Session: {active_sid}" if active_sid else "Start a fresh conversation — live SSE streaming & SQLite persistence.",
+        "AI Chat & Voice Studio",
+        f"Active Session: {active_sid}" if active_sid else "Type ya mic se bolein — live SSE streaming, tools & SQLite persistence.",
         chips=[
             f"{st.session_state.selected_provider}: {st.session_state.selected_model}",
             "Live SSE",
-            "Auto-Router ON" if st.session_state.auto_route else "Manual Model",
+            "Voice Ready" if voice_info.get("stt", {}).get("groq_ready") else "TTS Ready",
             "Web + RAG + Sandbox",
         ],
     )
+
+    _render_voice_command_panel(voice_info)
 
     if st.session_state.messages:
         col_sp, col_dl = st.columns([5, 1])
@@ -886,12 +1151,32 @@ def render_chat_page() -> None:
                         args=(card_prompt,),
                     )
 
-    for msg in st.session_state.messages:
+    active_audio = st.session_state.voice_last_audio
+    for idx, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg["role"] == "assistant":
-                if msg.get("meta"):
-                    st.caption(f"Engine: `{msg['meta']}`")
+                c_meta, c_listen = st.columns([5, 1])
+                with c_meta:
+                    if msg.get("meta"):
+                        st.caption(f"Engine: `{msg['meta']}`")
+                with c_listen:
+                    if st.button("🔊 Listen", key=f"listen_msg_{idx}", width="stretch"):
+                        with st.spinner("Generating voice..."):
+                            tts_err = _synthesize_message_audio(idx, msg.get("content", ""))
+                        if tts_err:
+                            st.error(tts_err)
+                        else:
+                            st.rerun()
+
+                if active_audio and active_audio.get("msg_idx") == idx:
+                    st.audio(
+                        active_audio["bytes"],
+                        format=active_audio.get("mime", "audio/mpeg"),
+                        autoplay=bool(active_audio.get("autoplay", False)),
+                    )
+                    active_audio["autoplay"] = False
+
                 render_execution_steps(msg.get("steps", []))
 
     if st.session_state.queued_prompt:
@@ -1659,7 +1944,7 @@ def main() -> None:
     if active_page == "Command Center":
         render_dashboard_page(snapshot)
     elif active_page == "AI Chat":
-        render_chat_page()
+        render_chat_page(snapshot)
     elif active_page == "AI Workflow":
         render_workflow_page()
     elif active_page == "Vision Studio":
