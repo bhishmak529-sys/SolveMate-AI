@@ -1,11 +1,10 @@
 """
-SolveMate AI — Level 5 Bento Command Center UI (with Live SSE Token Streaming).
+SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Vision Studio).
 Features:
 - Real-time word-by-word SSE streaming + live tool status trace in AI Chat
+- Vision Studio for PNG/JPEG/WebP upload & optional camera capture (Ollama/Gemini)
 - Instant Command Bar with 1-click prompt launchers
-- Elevated Bento Box Cards with capability tags & hover animations
-- Live Active Subsystems Matrix + Recent Activity panel
-- Single /api/snapshot cache + persistent HTTP pool + single-pass callbacks
+- Elevated Bento Box Cards + Live Engine Stack matrix + /api/snapshot cache
 """
 
 import json
@@ -56,6 +55,7 @@ def call_backend(
     method: str,
     endpoint: str,
     payload: dict[str, Any] | None = None,
+    data: dict[str, Any] | None = None,
     files: dict[str, Any] | None = None,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
 ) -> tuple[Any | None, str | None]:
@@ -65,6 +65,7 @@ def call_backend(
             method=method.upper(),
             url=url,
             json=payload,
+            data=data,
             files=files,
             timeout=timeout,
         )
@@ -142,12 +143,13 @@ DEFAULT_MODELS_INFO: dict[str, Any] = {
 @st.cache_data(ttl=15, show_spinner=False)
 def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> dict[str, Any]:
     endpoint = "/api/snapshot?refresh_models=true" if refresh_models else "/api/snapshot"
-    data, err = call_backend("GET", endpoint, timeout=4)
+    data, err = call_backend("GET", endpoint, timeout=5)
     if err or not data:
         return {
             "health": None,
             "health_err": err or "Backend unavailable",
             "models": DEFAULT_MODELS_INFO,
+            "vision_models": [],
             "sessions": [],
             "tasks": [],
             "documents": [],
@@ -159,6 +161,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
         "health": data.get("health"),
         "health_err": None,
         "models": data.get("models") or DEFAULT_MODELS_INFO,
+        "vision_models": data.get("vision_models") or [],
         "sessions": data.get("sessions") or [],
         "tasks": data.get("tasks") or [],
         "documents": data.get("documents") or [],
@@ -187,6 +190,12 @@ def init_session_state() -> None:
         "queued_prompt": None,
         "ui_error": None,
         "force_refresh_models": False,
+        "vision_provider": "ollama",
+        "vision_prompt": (
+            "Read any text, code, error messages, or diagrams in this image "
+            "and explain the key findings or fix step by step."
+        ),
+        "vision_result": None,
         "sandbox_code": (
             "import statistics\n"
             "scores = [78, 84, 91, 88, 95, 82]\n"
@@ -210,6 +219,10 @@ def launch_prompt_in_chat_cb(prompt_text: str) -> None:
     st.session_state.messages = []
     st.session_state.queued_prompt = prompt_text
     st.session_state.active_page = "AI Chat"
+
+
+def set_vision_prompt_cb(prompt_text: str) -> None:
+    st.session_state.vision_prompt = prompt_text
 
 
 def load_session_into_chat(session_id: str) -> str | None:
@@ -357,6 +370,7 @@ def render_execution_steps(steps: list[dict[str, Any]]) -> None:
 def render_sidebar(snapshot: dict[str, Any]) -> str:
     pending_count = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
     models_info = snapshot["models"]
+    vision_count = len(snapshot.get("vision_models") or [])
 
     with st.sidebar:
         render_brand_block()
@@ -365,6 +379,7 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
             ("Command Center", "⌘  Command Center"),
             ("AI Chat", "💬  AI Chat"),
             ("AI Workflow", "⚡  Workflow Studio"),
+            ("Vision Studio", f"👁  Vision Studio ({vision_count})" if vision_count else "👁  Vision Studio"),
             ("Python Sandbox", "🐍  Python Sandbox"),
             (
                 "Approvals & Checklists",
@@ -501,8 +516,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     active_model = f"{st.session_state.selected_provider}:{st.session_state.selected_model}"
     render_hero(
         "SolveMate Command Center",
-        "Local-first multi-model AI agent workspace with SSE Streaming, LangGraph, Hybrid RAG & Python Sandbox.",
-        chips=[active_model, "Level 5 · SSE", "Fast Cache ON"],
+        "Local-first multi-model AI agent workspace with SSE Streaming, Vision Studio, Hybrid RAG & Python Sandbox.",
+        chips=[active_model, "Level 5 · Vision", "Fast Cache ON"],
     )
 
     checklists = snapshot["checklists"]
@@ -510,6 +525,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     total_items = len(checklists)
     pct_done = int((done_items / total_items) * 100) if total_items else 0
     pending_tasks = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
+    vision_models = snapshot.get("vision_models") or []
+    gemini_ready = bool(snapshot["models"].get("gemini_configured"))
 
     render_kpi_grid(
         [
@@ -554,19 +571,28 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                 "I have 150 pages left before 2027-01-15. How many days are left and pages per day needed?",
             ),
             (
-                "📄 Summarize Vault",
-                "Search my uploaded documents and give a structured summary of the key points.",
+                "👁 Open Vision Studio",
+                "__OPEN_VISION__",
             ),
         ]
         for idx, (lbl, prompt_val) in enumerate(quick_chips):
             with chip_cols[idx]:
-                st.button(
-                    lbl,
-                    key=f"cmd_chip_{idx}",
-                    width="stretch",
-                    on_click=launch_prompt_in_chat_cb,
-                    args=(prompt_val,),
-                )
+                if prompt_val == "__OPEN_VISION__":
+                    st.button(
+                        lbl,
+                        key=f"cmd_chip_{idx}",
+                        width="stretch",
+                        on_click=set_page_cb,
+                        args=("Vision Studio",),
+                    )
+                else:
+                    st.button(
+                        lbl,
+                        key=f"cmd_chip_{idx}",
+                        width="stretch",
+                        on_click=launch_prompt_in_chat_cb,
+                        args=(prompt_val,),
+                    )
 
     col_left, col_right = st.columns([3, 2], gap="large")
 
@@ -591,6 +617,22 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                 )
 
         with q2:
+            with st.container(key="bento_vision"):
+                render_bento_card_header(
+                    "👁",
+                    "Vision Studio",
+                    "Image Reader",
+                    "Upload error screenshots, diagrams, or handwritten notes for local Ollama or Gemini analysis.",
+                )
+                st.button(
+                    "Open Vision Studio ->",
+                    width="stretch",
+                    on_click=set_page_cb,
+                    args=("Vision Studio",),
+                )
+
+        q3, q4 = st.columns(2, gap="medium")
+        with q3:
             with st.container(key="bento_workflow"):
                 render_bento_card_header(
                     "⚡",
@@ -605,8 +647,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     args=("AI Workflow",),
                 )
 
-        q3, q4 = st.columns(2, gap="medium")
-        with q3:
+        with q4:
             with st.container(key="bento_sandbox"):
                 render_bento_card_header(
                     "🐍",
@@ -621,30 +662,18 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     args=("Python Sandbox",),
                 )
 
-        with q4:
-            with st.container(key="bento_approvals"):
-                render_bento_card_header(
-                    "✓",
-                    "Approvals & Checklists",
-                    f"{pending_tasks} Pending" if pending_tasks else "HITL Gate",
-                    "Human-in-the-loop safety hub to inspect and approve file exports, checklists & n8n webhooks.",
-                )
-                st.button(
-                    "Open Approval Hub ->",
-                    width="stretch",
-                    on_click=set_page_cb,
-                    args=("Approvals & Checklists",),
-                )
-
     with col_right:
         render_section_heading("Live Engine Stack")
         is_online = snapshot["health"] is not None
+        vision_ready = len(vision_models) > 0 or gemini_ready
+        vision_label = f"{len(vision_models)} Local" if vision_models else ("Gemini" if gemini_ready else "Needs VLM")
+
         with st.container(key="bento_stack"):
             render_capability_matrix(
                 [
                     ("Backend API", "Online" if is_online else "Offline", is_online),
                     ("SSE Stream", "Active" if is_online else "Offline", is_online),
-                    ("Auto-Router", "Active" if st.session_state.auto_route else "Manual", st.session_state.auto_route),
+                    ("Vision Reader", vision_label, vision_ready),
                     ("Hybrid RAG", f"{len(snapshot['documents'])} Docs", len(snapshot["documents"]) > 0),
                     ("AST Sandbox", "Ready", is_online),
                     ("HITL Queue", f"{pending_tasks} Wait", pending_tasks == 0),
@@ -973,7 +1002,188 @@ def render_workflow_page() -> None:
                 )
 
 
-# --- Page 4: Python Sandbox Playground ---
+# --- Page 4: Vision Studio (NEW Level 5 — Step 29) ---
+
+
+def render_vision_page(snapshot: dict[str, Any]) -> None:
+    vision_models = snapshot.get("vision_models") or []
+    models_info = snapshot["models"]
+    gemini_ready = bool(models_info.get("gemini_configured"))
+
+    render_hero(
+        "Vision Studio (Image Reader)",
+        "Analyze error screenshots, code snippets, diagrams, or handwritten notes locally or via Gemini Vision.",
+        chips=[
+            f"Ollama VLM: {vision_models[0]}" if vision_models else "Ollama VLM: Not Pulled",
+            "PNG / JPEG / WebP",
+            "Max 8 MB",
+        ],
+    )
+
+    if not vision_models and not gemini_ready:
+        st.info(
+            "Local vision model abhi installed nahi hai. Terminal mein chalayein: "
+            "`ollama pull qwen3-vl:4b` (ya lighter `ollama pull qwen3-vl:2b`), "
+            "phir sidebar mein **Refresh Workspace** click karein."
+        )
+
+    presets = [
+        (
+            "🐞 Debug Error",
+            "Read the error message and code in this screenshot. Explain the root cause and give the exact fix.",
+        ),
+        (
+            "📝 OCR Text",
+            "Transcribe all readable text from this image accurately, preserving line breaks and structure.",
+        ),
+        (
+            "📊 Explain Diagram",
+            "Explain this chart, diagram, or architecture clearly with bullet points and key takeaways.",
+        ),
+        (
+            "📚 Study Notes",
+            "Summarize these notes into clean, easy-to-revise bullet points and highlight important formulas or terms.",
+        ),
+    ]
+
+    st.caption("QUICK ANALYSIS PRESETS")
+    p_cols = st.columns(len(presets))
+    for idx, (label, text_val) in enumerate(presets):
+        with p_cols[idx]:
+            st.button(
+                label,
+                key=f"vis_pre_{idx}",
+                width="stretch",
+                on_click=set_vision_prompt_cb,
+                args=(text_val,),
+            )
+
+    col_left, col_right = st.columns([1, 1], gap="large")
+
+    active_image = None
+    with col_left:
+        with st.container(key="bento_vis_input"):
+            st.caption("IMAGE INPUT")
+            uploaded_img = st.file_uploader(
+                "Upload screenshot or photo (max 8 MB)",
+                type=["png", "jpg", "jpeg", "webp"],
+                key="vision_file_uploader",
+            )
+            use_camera = st.checkbox("Use Webcam Camera instead", value=False, key="vision_use_cam")
+            if use_camera:
+                cam_img = st.camera_input("Capture image", key="vision_cam_input")
+                active_image = cam_img or uploaded_img
+            else:
+                active_image = uploaded_img
+
+            if active_image is not None:
+                st.image(active_image, caption=active_image.name, use_container_width=True)
+
+    with col_right:
+        with st.container(key="bento_vis_controls"):
+            st.caption("VISION ENGINE & PROMPT")
+            v_providers = ["ollama", "gemini"]
+            if st.session_state.vision_provider not in v_providers:
+                st.session_state.vision_provider = "ollama"
+
+            chosen_v_prov = st.selectbox(
+                "Vision Provider",
+                options=v_providers,
+                key="vision_provider",
+                format_func=lambda p: (
+                    f"Ollama Local ({len(vision_models)} ready)"
+                    if p == "ollama"
+                    else f"Gemini Vision ({'Ready' if gemini_ready else 'Needs GEMINI_API_KEY'})"
+                ),
+            )
+
+            if chosen_v_prov == "ollama":
+                v_model_opts = vision_models if vision_models else ["(pull qwen3-vl:4b first)"]
+            else:
+                v_model_opts = models_info.get("gemini_models") or ["gemini-2.5-flash"]
+
+            chosen_v_model = st.selectbox(
+                "Vision Model",
+                options=v_model_opts,
+                key="vision_model_select",
+            )
+
+            v_prompt = st.text_area(
+                "What should SolveMate AI inspect?",
+                key="vision_prompt",
+                height=140,
+                max_chars=1500,
+            )
+
+            can_submit = active_image is not None and (
+                (chosen_v_prov == "ollama" and bool(vision_models))
+                or (chosen_v_prov == "gemini" and gemini_ready)
+            )
+            run_vision = st.button(
+                "👁 Analyze Image",
+                type="primary",
+                width="stretch",
+                disabled=not can_submit,
+            )
+
+    if run_vision and active_image is not None:
+        with st.spinner(f"Analyzing image with {chosen_v_prov} / {chosen_v_model}..."):
+            res, err = call_backend(
+                "POST",
+                "/api/vision/analyze",
+                data={
+                    "prompt": v_prompt.strip(),
+                    "provider": chosen_v_prov,
+                    "model_name": chosen_v_model,
+                },
+                files={
+                    "file": (
+                        active_image.name,
+                        active_image.getvalue(),
+                        active_image.type or "application/octet-stream",
+                    )
+                },
+                timeout=180,
+            )
+        if err:
+            st.error(err)
+        elif res:
+            st.session_state.vision_result = res
+
+    v_res = st.session_state.vision_result
+    if v_res:
+        render_section_heading("Vision Analysis Result")
+        with st.container(key="bento_vis_output"):
+            st.caption(
+                f"Engine: `{v_res.get('provider_used', '')} / {v_res.get('model_used', '')}` · "
+                f"File: `{v_res.get('filename', '')}` ({v_res.get('mime_type', '')})"
+            )
+            st.markdown(v_res.get("answer", ""))
+
+            c_dl, c_chat = st.columns(2)
+            with c_dl:
+                st.download_button(
+                    "⬇ Download Analysis (.md)",
+                    data=f"# Vision Analysis ({v_res.get('filename', 'image')})\n\n{v_res.get('answer', '')}\n",
+                    file_name="solvemate_vision_analysis.md",
+                    mime="text/markdown",
+                    width="stretch",
+                )
+            with c_chat:
+                followup_prompt = (
+                    f"Based on this image analysis, help me take the next step:\n\n"
+                    f"{v_res.get('answer', '')[:1200]}"
+                )
+                st.button(
+                    "Continue in AI Chat ->",
+                    type="primary",
+                    width="stretch",
+                    on_click=launch_prompt_in_chat_cb,
+                    args=(followup_prompt,),
+                )
+
+
+# --- Page 5: Python Sandbox Playground ---
 
 
 def render_sandbox_page() -> None:
@@ -1054,7 +1264,7 @@ def render_sandbox_page() -> None:
                     st.code(res["stderr"], language="text")
 
 
-# --- Page 5: Approvals & Checklists ---
+# --- Page 6: Approvals & Checklists ---
 
 
 def render_approvals_page(snapshot: dict[str, Any]) -> None:
@@ -1199,7 +1409,7 @@ def render_approvals_page(snapshot: dict[str, Any]) -> None:
                                 st.success("Queued! Open the Approval Queue tab to approve and execute.")
 
 
-# --- Page 6: Quick Task Planner ---
+# --- Page 7: Quick Task Planner ---
 
 
 def render_planner_page() -> None:
@@ -1254,7 +1464,7 @@ def render_planner_page() -> None:
                 st.success("Quality Check Passed: action steps and questions are properly separated.")
 
 
-# --- Page 7: Knowledge Vault (RAG) ---
+# --- Page 8: Knowledge Vault (RAG) ---
 
 
 def render_documents_page(snapshot: dict[str, Any]) -> None:
@@ -1316,7 +1526,7 @@ def render_documents_page(snapshot: dict[str, Any]) -> None:
                 )
 
 
-# --- Page 8: Consent-Based Memory ---
+# --- Page 9: Consent-Based Memory ---
 
 
 def render_memory_page(snapshot: dict[str, Any]) -> None:
@@ -1423,6 +1633,8 @@ def main() -> None:
         render_chat_page()
     elif active_page == "AI Workflow":
         render_workflow_page()
+    elif active_page == "Vision Studio":
+        render_vision_page(snapshot)
     elif active_page == "Python Sandbox":
         render_sandbox_page()
     elif active_page == "Approvals & Checklists":

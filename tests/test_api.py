@@ -1,5 +1,5 @@
 """
-Automated verification tests for SolveMate AI (Level 5 — SSE Streaming Ready).
+Automated verification tests for SolveMate AI (Level 5 — SSE Streaming + Vision Studio).
 Runs against an isolated temporary SQLite database.
 """
 
@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from backend.app.main import app  # noqa: E402
 from backend.app.tools.basic_tools import days_until_deadline, safe_calculator  # noqa: E402
+from backend.app.tools.vision import detect_image_mime  # noqa: E402
 
 
 class TestSolveMateAPI(unittest.TestCase):
@@ -39,6 +40,41 @@ class TestSolveMateAPI(unittest.TestCase):
         body = models_res.json()
         self.assertIn("ollama_models", body)
         self.assertIn("default_model", body)
+
+    def test_vision_endpoints_and_mime_validation(self) -> None:
+        self.assertEqual(detect_image_mime(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16), "image/png")
+        self.assertEqual(detect_image_mime(b"\xff\xd8\xff\xe0" + b"\x00" * 16), "image/jpeg")
+        self.assertEqual(detect_image_mime(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 8), "image/webp")
+        with self.assertRaises(ValueError):
+            detect_image_mime(b"plain text disguised as image")
+
+        models_res = self.client.get("/api/vision/models")
+        self.assertEqual(models_res.status_code, 200)
+        self.assertIn("ollama_vision_models", models_res.json())
+
+        bad_file = self.client.post(
+            "/api/vision/analyze",
+            files={"file": ("fake.png", b"not-a-real-image", "image/png")},
+            data={"prompt": "Describe this", "provider": "ollama"},
+        )
+        self.assertEqual(bad_file.status_code, 400)
+
+        fake_result = {
+            "provider_used": "ollama",
+            "model_used": "qwen3-vl:4b",
+            "mime_type": "image/png",
+            "filename": "sample.png",
+            "answer": "Detected a Python SyntaxError on line 4.",
+        }
+        with patch("backend.app.main.analyze_image_bytes", return_value=fake_result):
+            ok_res = self.client.post(
+                "/api/vision/analyze",
+                files={"file": ("sample.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 24, "image/png")},
+                data={"prompt": "Find the bug", "provider": "ollama", "model_name": "qwen3-vl:4b"},
+            )
+        self.assertEqual(ok_res.status_code, 200)
+        self.assertEqual(ok_res.json()["model_used"], "qwen3-vl:4b")
+        self.assertIn("SyntaxError", ok_res.json()["answer"])
 
     def test_python_sandbox_endpoint(self) -> None:
         safe = self.client.post("/api/sandbox/run", json={"code": "print(6 * 7)"})

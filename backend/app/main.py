@@ -1,14 +1,15 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 5 — Live SSE Streaming + Fast Snapshot).
+FastAPI Backend Entry Point for SolveMate AI (Level 5 — SSE Streaming + Vision Studio).
 """
 
 import json
 import logging
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -27,7 +28,7 @@ from backend.app.automation.task_executor import (
     toggle_checklist_item,
 )
 from backend.app.core.config import get_settings
-from backend.app.core.llm_factory import list_available_providers
+from backend.app.core.llm_factory import DEFAULT_GEMINI_MODELS, list_available_providers
 from backend.app.memory.database import (
     delete_session,
     delete_user_memory,
@@ -44,6 +45,12 @@ from backend.app.rag.pdf_rag import (
     list_documents,
 )
 from backend.app.tools.code_sandbox import execute_python_sandbox
+from backend.app.tools.vision import (
+    DEFAULT_VISION_PROMPT,
+    MAX_IMAGE_BYTES,
+    analyze_image_bytes,
+    list_ollama_vision_models,
+)
 
 settings = get_settings()
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -72,7 +79,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.7.0",
+    version="0.8.0",
     lifespan=lifespan,
 )
 
@@ -106,6 +113,14 @@ class SandboxResponse(BaseModel):
     stdout: str
     stderr: str
     error: str | None = None
+
+
+class VisionResponse(BaseModel):
+    provider_used: str
+    model_used: str
+    mime_type: str
+    filename: str
+    answer: str
 
 
 class HealthResponse(BaseModel):
@@ -240,6 +255,15 @@ def get_available_models(refresh: bool = Query(default=False)) -> dict[str, Any]
     return list_available_providers(force_refresh=refresh)
 
 
+@app.get("/api/vision/models", tags=["Vision"])
+def get_vision_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
+    return {
+        "ollama_vision_models": list_ollama_vision_models(force_refresh=refresh),
+        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "gemini_models": DEFAULT_GEMINI_MODELS,
+    }
+
+
 @app.get("/api/snapshot", tags=["System"])
 def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[str, Any]:
     return {
@@ -251,6 +275,7 @@ def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[
             "ollama_base_url": settings.ollama_base_url,
         },
         "models": list_available_providers(force_refresh=refresh_models),
+        "vision_models": list_ollama_vision_models(force_refresh=refresh_models),
         "sessions": list_sessions(),
         "tasks": list_tasks(),
         "documents": list_documents(),
@@ -266,6 +291,42 @@ def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[
             for item in list_checklists()
         ],
     }
+
+
+# --- Vision Endpoint ---
+
+
+@app.post("/api/vision/analyze", response_model=VisionResponse, tags=["Vision"])
+def analyze_uploaded_image(
+    file: UploadFile = File(...),
+    prompt: str = Form(default=DEFAULT_VISION_PROMPT),
+    provider: Literal["ollama", "gemini"] = Form(default="ollama"),
+    model_name: str | None = Form(default=None),
+) -> VisionResponse:
+    filename = (file.filename or "image").strip()
+    image_bytes = file.file.read()
+    if not image_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image is empty.")
+    if len(image_bytes) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Image exceeds 8 MB size limit.")
+
+    try:
+        result = analyze_image_bytes(
+            image_bytes=image_bytes,
+            prompt=prompt,
+            filename=filename,
+            provider=provider,
+            model_name=model_name,
+        )
+        return VisionResponse(**result)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Error while running /api/vision/analyze")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Vision analysis failed ({type(exc).__name__}). Check Ollama/Gemini status.",
+        ) from None
 
 
 # --- Code Sandbox Endpoint ---
