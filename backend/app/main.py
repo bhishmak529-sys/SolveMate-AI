@@ -1,5 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 3 Complete).
+FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model & Auto-Routing).
 """
 
 import logging
@@ -25,6 +25,7 @@ from backend.app.automation.task_executor import (
     toggle_checklist_item,
 )
 from backend.app.core.config import get_settings
+from backend.app.core.llm_factory import list_available_providers
 from backend.app.memory.database import (
     delete_session,
     delete_user_memory,
@@ -63,7 +64,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.4.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -78,6 +79,9 @@ class ProblemRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=2000)
     session_id: str | None = Field(default=None, max_length=100)
+    provider: Literal["ollama", "groq", "gemini"] = Field(default="ollama")
+    model_name: str | None = Field(default=None, max_length=120)
+    auto_route: bool = Field(default=False)
 
 
 class WorkflowRequest(BaseModel):
@@ -106,6 +110,8 @@ class ExecutionStep(BaseModel):
 
 class ChatResponse(BaseModel):
     session_id: str
+    provider_used: str = "ollama"
+    model_used: str = ""
     answer: str
     steps: list[ExecutionStep]
 
@@ -210,6 +216,11 @@ def health_check() -> HealthResponse:
     )
 
 
+@app.get("/api/models", tags=["System"])
+def get_available_models() -> dict[str, Any]:
+    return list_available_providers()
+
+
 # --- Agent & Workflow Endpoints ---
 
 
@@ -246,10 +257,18 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
     )
 
     try:
-        result = run_agent_query(cleaned_message, session_id=active_session_id)
+        result = run_agent_query(
+            cleaned_message,
+            session_id=active_session_id,
+            provider=request.provider,
+            model_name=request.model_name,
+            auto_route=request.auto_route,
+        )
         steps = [ExecutionStep(**step) for step in result.get("steps", [])]
         return ChatResponse(
             session_id=active_session_id,
+            provider_used=result.get("provider_used", request.provider),
+            model_used=result.get("model_used", ""),
             answer=result.get("answer", ""),
             steps=steps,
         )
@@ -259,7 +278,7 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
         logger.exception("Error while running /api/chat")
         raise HTTPException(
             status_code=500,
-            detail="Agent execution failed. Check that Ollama is running locally.",
+            detail="Agent execution failed. Check that your selected provider/Ollama is running.",
         ) from None
 
 

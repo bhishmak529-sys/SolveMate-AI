@@ -1,5 +1,5 @@
 """
-Main Tool-Calling Agent for SolveMate AI (Level 2 — Memory + Web + Document RAG).
+Main Tool-Calling Agent for SolveMate AI (Level 4 — Multi-Model & Auto-Routing).
 """
 
 import logging
@@ -8,11 +8,14 @@ from typing import Any
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware
-from langchain_ollama import ChatOllama
 
 from backend.app.core.config import get_settings
+from backend.app.core.llm_factory import (
+    get_chat_model,
+    list_ollama_models,
+    select_auto_model,
+)
 from backend.app.memory.database import (
-    delete_session,
     get_session_messages,
     init_db,
     list_user_memories,
@@ -62,14 +65,15 @@ def build_system_prompt(memories: list[dict[str, Any]]) -> str:
     )
 
 
-def build_main_agent(memories: list[dict[str, Any]] | None = None):
-    settings = get_settings()
-
-    llm = ChatOllama(
-        model=settings.ollama_model,
-        base_url=settings.ollama_base_url,
+def build_main_agent(
+    memories: list[dict[str, Any]] | None = None,
+    provider: str = "ollama",
+    model_name: str | None = None,
+) -> tuple[Any, str, str]:
+    llm, resolved_provider, resolved_model = get_chat_model(
+        provider=provider,
+        model_name=model_name,
         temperature=0.0,
-        num_ctx=settings.ollama_num_ctx,
     )
 
     call_limiter = ModelCallLimitMiddleware(
@@ -77,12 +81,13 @@ def build_main_agent(memories: list[dict[str, Any]] | None = None):
         exit_behavior="end",
     )
 
-    return create_agent(
+    agent = create_agent(
         model=llm,
         tools=ALL_TOOLS,
         system_prompt=build_system_prompt(memories or []),
         middleware=[call_limiter],
     )
+    return agent, resolved_provider, resolved_model
 
 
 def extract_turn_output(messages: list[Any]) -> tuple[str, list[dict[str, str]]]:
@@ -123,13 +128,26 @@ def run_agent_query(
     user_query: str,
     session_id: str | None = None,
     history_limit: int = 10,
+    provider: str = "ollama",
+    model_name: str | None = None,
+    auto_route: bool = False,
 ) -> dict[str, Any]:
     cleaned_query = user_query.strip()
     if not cleaned_query:
         raise ValueError("Query cannot be empty.")
 
     init_db()
+    settings = get_settings()
     memories = list_user_memories()
+
+    chosen_model = model_name
+    if auto_route and (provider or "ollama").strip().lower() == "ollama":
+        installed = list_ollama_models()
+        chosen_model = select_auto_model(
+            cleaned_query,
+            installed_models=installed,
+            default_model=model_name or settings.ollama_model,
+        )
 
     input_messages: list[dict[str, str]] = []
     cleaned_session_id = session_id.strip() if session_id else None
@@ -141,15 +159,20 @@ def run_agent_query(
 
     input_messages.append({"role": "user", "content": cleaned_query})
 
-    logger.info(
-        "Running SolveMate AI main agent | session_id=%s | history_msgs=%d | memories=%d | tools=%d",
-        cleaned_session_id or "none",
-        len(input_messages) - 1,
-        len(memories),
-        len(ALL_TOOLS),
+    agent, resolved_provider, resolved_model = build_main_agent(
+        memories=memories,
+        provider=provider,
+        model_name=chosen_model,
     )
 
-    agent = build_main_agent(memories=memories)
+    logger.info(
+        "Running agent | provider=%s | model=%s | auto_route=%s | session=%s",
+        resolved_provider,
+        resolved_model,
+        auto_route,
+        cleaned_session_id or "none",
+    )
+
     raw_result = agent.invoke(
         {"messages": input_messages},
         config={"recursion_limit": 30},
@@ -165,6 +188,8 @@ def run_agent_query(
 
     return {
         "session_id": cleaned_session_id,
+        "provider_used": resolved_provider,
+        "model_used": resolved_model,
         "answer": final_answer,
         "steps": steps,
         "messages": new_messages,
@@ -173,9 +198,9 @@ def run_agent_query(
 
 if __name__ == "__main__":
     try:
-        res = run_agent_query("Search the web for the official Python website URL.")
-        print("Tools used:", [s["tool_name"] for s in res["steps"] if s["step_type"] == "tool_call"])
-        print("Answer:\n", res["answer"])
+        res = run_agent_query("What is 25 * 16?", auto_route=True)
+        print("Provider/Model:", res["provider_used"], "/", res["model_used"])
+        print("Answer:", res["answer"])
     except Exception as exc:
         logger.error("Agent test failed: %s", exc)
         sys.exit(1)
