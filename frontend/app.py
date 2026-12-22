@@ -1,6 +1,7 @@
 """
-SolveMate AI — Level 4 Next-Gen Bento Command Center UI.
+SolveMate AI — Level 5 Bento Command Center UI (with Live SSE Token Streaming).
 Features:
+- Real-time word-by-word SSE streaming + live tool status trace in AI Chat
 - Instant Command Bar with 1-click prompt launchers
 - Elevated Bento Box Cards with capability tags & hover animations
 - Live Active Subsystems Matrix + Recent Activity panel
@@ -83,6 +84,48 @@ def call_backend(
         return None, detail
     except requests.exceptions.RequestException as exc:
         return None, f"Unexpected network error: {exc}"
+
+
+def stream_chat_sse(payload: dict[str, Any]):
+    """Yield (event_name, json_data) tuples from POST /api/chat/stream."""
+    url = f"{BACKEND_URL}/api/chat/stream"
+    with get_http_session().post(
+        url,
+        json=payload,
+        headers={"Accept": "text/event-stream"},
+        stream=True,
+        timeout=(10, REQUEST_TIMEOUT_SECONDS),
+    ) as resp:
+        resp.raise_for_status()
+        event_name = "message"
+        data_lines: list[str] = []
+
+        for raw_line in resp.iter_lines(decode_unicode=True):
+            if raw_line is None:
+                continue
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                if data_lines:
+                    raw_payload = "\n".join(data_lines)
+                    data_lines = []
+                    try:
+                        yield event_name, json.loads(raw_payload)
+                    except json.JSONDecodeError:
+                        pass
+                    event_name = "message"
+                continue
+            if line.startswith(":"):
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+
+        if data_lines:
+            try:
+                yield event_name, json.loads("\n".join(data_lines))
+            except json.JSONDecodeError:
+                pass
 
 
 DEFAULT_MODELS_INFO: dict[str, Any] = {
@@ -458,8 +501,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     active_model = f"{st.session_state.selected_provider}:{st.session_state.selected_model}"
     render_hero(
         "SolveMate Command Center",
-        "Local-first multi-model AI agent workspace with LangGraph, Hybrid RAG, Python Sandbox & Human Approvals.",
-        chips=[active_model, "Level 4 Pro", "Fast Cache ON"],
+        "Local-first multi-model AI agent workspace with SSE Streaming, LangGraph, Hybrid RAG & Python Sandbox.",
+        chips=[active_model, "Level 5 · SSE", "Fast Cache ON"],
     )
 
     checklists = snapshot["checklists"]
@@ -479,7 +522,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
 
     # Instant Command Palette Bar
     with st.container(key="bento_cmdbar"):
-        st.caption("⚡ INSTANT COMMAND BAR — ASK ANYTHING & JUMP STRAIGHT INTO EXECUTION")
+        st.caption("⚡ INSTANT COMMAND BAR — ASK ANYTHING & JUMP STRAIGHT INTO LIVE STREAMING")
         with st.form("dash_cmd_form", clear_on_submit=True):
             c_in, c_go = st.columns([5, 1])
             with c_in:
@@ -536,8 +579,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                 render_bento_card_header(
                     "💬",
                     "Multi-Model AI Chat",
-                    "6 Tools",
-                    "Switch Ollama, Groq, or Gemini live with autonomous tool calling, web search, RAG & Python sandbox.",
+                    "Live SSE",
+                    "Switch Ollama, Groq, or Gemini live with token-by-token streaming, tools, web search & RAG.",
                 )
                 st.button(
                     "Open AI Chat ->",
@@ -600,10 +643,10 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
             render_capability_matrix(
                 [
                     ("Backend API", "Online" if is_online else "Offline", is_online),
+                    ("SSE Stream", "Active" if is_online else "Offline", is_online),
                     ("Auto-Router", "Active" if st.session_state.auto_route else "Manual", st.session_state.auto_route),
                     ("Hybrid RAG", f"{len(snapshot['documents'])} Docs", len(snapshot["documents"]) > 0),
                     ("AST Sandbox", "Ready", is_online),
-                    ("Consent Memory", f"{len(snapshot['memories'])} Saved", len(snapshot["memories"]) > 0),
                     ("HITL Queue", f"{pending_tasks} Wait", pending_tasks == 0),
                 ]
             )
@@ -630,7 +673,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     st.divider()
 
 
-# --- Page 2: Advanced AI Chat ---
+# --- Page 2: Advanced AI Chat (Live SSE Token Streaming) ---
 
 
 def _execute_chat_prompt(prompt_text: str) -> None:
@@ -649,31 +692,92 @@ def _execute_chat_prompt(prompt_text: str) -> None:
         st.markdown(prompt_text)
 
     with st.chat_message("assistant"):
-        with st.status(
-            f"Running {st.session_state.selected_provider} / {st.session_state.selected_model}...",
+        status_box = st.status(
+            f"Streaming {st.session_state.selected_provider} / {st.session_state.selected_model}...",
             expanded=True,
-        ) as status:
-            st.write("Checking memory, tools, web search & Python sandbox...")
-            data, error = call_backend("POST", "/api/chat", payload=payload)
-            if error:
-                status.update(label="Execution failed", state="error")
-            else:
-                used = f"{data.get('provider_used', '')} · {data.get('model_used', '')}"
-                status.update(label=f"Ready ({used})", state="complete", expanded=False)
+        )
+        answer_ph = st.empty()
 
-        if error:
-            st.error(error)
-            st.session_state.messages.append(
-                {"role": "assistant", "content": f"Error: {error}", "steps": []}
-            )
-        elif data:
-            st.session_state.active_session_id = data.get("session_id")
+        streamed_text = ""
+        steps: list[dict[str, Any]] = []
+        meta_label = f"{st.session_state.selected_provider} / {st.session_state.selected_model}"
+        resolved_session_id = st.session_state.active_session_id
+        error_msg: str | None = None
+
+        try:
+            for event_name, evt in stream_chat_sse(payload):
+                if event_name == "status":
+                    msg = str(evt.get("message", "Working..."))
+                    status_box.write(msg)
+                    if evt.get("session_id"):
+                        resolved_session_id = str(evt["session_id"])
+                    if evt.get("provider_used") and evt.get("model_used"):
+                        meta_label = f"{evt['provider_used']} / {evt['model_used']}"
+
+                elif event_name == "step":
+                    step_item = evt.get("step")
+                    if isinstance(step_item, dict):
+                        steps.append(step_item)
+
+                elif event_name == "reset_answer":
+                    streamed_text = ""
+                    answer_ph.empty()
+
+                elif event_name == "token":
+                    chunk = str(evt.get("text", ""))
+                    if chunk:
+                        streamed_text += chunk
+                        answer_ph.markdown(streamed_text + "▌")
+
+                elif event_name == "done":
+                    if evt.get("session_id"):
+                        resolved_session_id = str(evt["session_id"])
+                    if evt.get("provider_used") and evt.get("model_used"):
+                        meta_label = f"{evt['provider_used']} / {evt['model_used']}"
+                    final_answer = str(evt.get("answer", streamed_text)).strip()
+                    if final_answer:
+                        streamed_text = final_answer
+                    if isinstance(evt.get("steps"), list):
+                        steps = evt["steps"]
+
+                elif event_name == "error":
+                    error_msg = str(evt.get("detail", "Streaming failed."))
+
+        except requests.exceptions.ConnectionError:
+            error_msg = "Cannot connect to FastAPI backend. Start uvicorn on port 8000."
+        except requests.exceptions.Timeout:
+            error_msg = f"Stream timed out after {REQUEST_TIMEOUT_SECONDS}s. Check Ollama."
+        except requests.exceptions.HTTPError as exc:
+            error_msg = "Backend returned an error."
+            if exc.response is not None:
+                try:
+                    error_msg = str(exc.response.json().get("detail", error_msg))
+                except ValueError:
+                    pass
+        except requests.exceptions.RequestException as exc:
+            error_msg = f"Streaming network error: {exc}"
+
+        if error_msg:
+            status_box.update(label="Execution failed", state="error")
+            answer_ph.empty()
+            st.error(error_msg)
             st.session_state.messages.append(
                 {
                     "role": "assistant",
-                    "content": data.get("answer", "No response returned."),
-                    "steps": data.get("steps", []),
-                    "meta": f"{data.get('provider_used', '')} / {data.get('model_used', '')}",
+                    "content": f"Error: {error_msg}",
+                    "steps": steps,
+                }
+            )
+        else:
+            answer_ph.markdown(streamed_text or "No response returned.")
+            status_box.update(label=f"Ready ({meta_label})", state="complete", expanded=False)
+            st.session_state.active_session_id = resolved_session_id
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": streamed_text or "No response returned.",
+                    "steps": steps,
+                    "meta": meta_label,
                 }
             )
             invalidate_workspace_cache()
@@ -684,12 +788,12 @@ def render_chat_page() -> None:
     active_sid = st.session_state.active_session_id
     render_hero(
         "AI Chat Studio",
-        f"Active Session: {active_sid}" if active_sid else "Start a fresh conversation — automatically saved in SQLite.",
+        f"Active Session: {active_sid}" if active_sid else "Start a fresh conversation — live SSE streaming & SQLite persistence.",
         chips=[
             f"{st.session_state.selected_provider}: {st.session_state.selected_model}",
+            "Live SSE",
             "Auto-Router ON" if st.session_state.auto_route else "Manual Model",
-            "Python Sandbox",
-            "Web + RAG",
+            "Web + RAG + Sandbox",
         ],
     )
 
@@ -1157,7 +1261,7 @@ def render_documents_page(snapshot: dict[str, Any]) -> None:
     render_hero(
         "Knowledge Vault (Hybrid RAG)",
         "Upload PDF, TXT, or Markdown files — indexed locally using Ollama embeddings + keyword scoring.",
-        chips=["nomic-embed-text", "SQLite Vector Store", "100% Private"],
+        chips=["nomic-embed-text", "SQLite Vector Store", "Local Private"],
     )
 
     with st.container(key="bento_rag_upload"):

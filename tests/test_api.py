@@ -1,5 +1,5 @@
 """
-Automated verification tests for SolveMate AI (Level 4 Complete).
+Automated verification tests for SolveMate AI (Level 5 — SSE Streaming Ready).
 Runs against an isolated temporary SQLite database.
 """
 
@@ -7,6 +7,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _TEMP_DIR = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ["SQLITE_DB_PATH"] = str(Path(_TEMP_DIR.name) / "test_solvemate.db")
@@ -49,6 +50,36 @@ class TestSolveMateAPI(unittest.TestCase):
         self.assertEqual(blocked.status_code, 200)
         self.assertFalse(blocked.json()["success"])
         self.assertIn("Blocked import", blocked.json()["error"])
+
+    def test_chat_stream_sse_validation_and_events(self) -> None:
+        blank = self.client.post("/api/chat/stream", json={"message": "   "})
+        self.assertEqual(blank.status_code, 400)
+
+        def fake_stream(*_args, **_kwargs):
+            yield {"type": "status", "message": "Using mock model", "provider_used": "ollama", "model_used": "qwen3:4b"}
+            yield {"type": "token", "text": "Hello "}
+            yield {"type": "token", "text": "World!"}
+            yield {
+                "type": "done",
+                "session_id": "test-sse-1",
+                "provider_used": "ollama",
+                "model_used": "qwen3:4b",
+                "answer": "Hello World!",
+                "steps": [],
+            }
+
+        with patch("backend.app.main.stream_agent_query", side_effect=fake_stream):
+            with self.client.stream("POST", "/api/chat/stream", json={"message": "Say hi"}) as res:
+                self.assertEqual(res.status_code, 200)
+                self.assertIn("text/event-stream", res.headers.get("content-type", ""))
+                self.assertEqual(res.headers.get("cache-control"), "no-cache")
+                self.assertEqual(res.headers.get("x-accel-buffering"), "no")
+                raw_body = "".join(res.iter_text())
+
+        self.assertIn("event: status", raw_body)
+        self.assertIn("event: token", raw_body)
+        self.assertIn("Hello World!", raw_body)
+        self.assertIn("event: done", raw_body)
 
     def test_memory_consent_and_crud(self) -> None:
         denied = self.client.post(
