@@ -1,9 +1,10 @@
 """
-SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Vision + Voice Command Mode).
+SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Vision + Voice + HITL n8n Bridge).
 Features:
 - Real-time word-by-word SSE streaming + live tool status trace in AI Chat
 - Voice Command Mode (Mic Speech-to-Text via Groq/Offline + Listen Audio via Edge/Windows TTS)
 - Vision Studio with direct Offline (Ollama) / Online (Gemini) switch
+- Workflow Studio -> n8n Human-in-the-Loop (HITL) Approval Bridge
 - Instant Command Bar + Elevated Bento Box Cards + /api/snapshot cache
 """
 
@@ -30,6 +31,7 @@ from ui_components import (
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 REQUEST_TIMEOUT_SECONDS = 180
+DEFAULT_N8N_URL = "http://localhost:5678/webhook/solvemate"
 
 st.set_page_config(
     page_title="SolveMate AI · Command Center",
@@ -205,6 +207,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
             "vision_models": [],
             "vision_gemini_ready": False,
             "voice": DEFAULT_VOICE_INFO,
+            "n8n_webhook_url": DEFAULT_N8N_URL,
             "sessions": [],
             "tasks": [],
             "documents": [],
@@ -219,6 +222,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
         "vision_models": data.get("vision_models") or [],
         "vision_gemini_ready": bool(data.get("vision_gemini_ready", False)),
         "voice": data.get("voice") or DEFAULT_VOICE_INFO,
+        "n8n_webhook_url": data.get("n8n_webhook_url") or DEFAULT_N8N_URL,
         "sessions": data.get("sessions") or [],
         "tasks": data.get("tasks") or [],
         "documents": data.get("documents") or [],
@@ -244,6 +248,8 @@ def init_session_state() -> None:
         "active_session_id": None,
         "messages": [],
         "last_workflow": None,
+        "wf_run_nonce": 0,
+        "wf_n8n_notice": None,
         "queued_prompt": None,
         "ui_error": None,
         "force_refresh_models": False,
@@ -749,7 +755,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                     "⚡",
                     "LangGraph Studio",
                     "4-Stage Graph",
-                    "Automated Research -> Plan -> Verify pipeline with auto-retry, markdown reports & approval queue.",
+                    "Automated Research -> Plan -> Verify pipeline with auto-retry, markdown reports & n8n HITL bridge.",
                 )
                 st.button(
                     "Open Workflow Studio ->",
@@ -1192,14 +1198,14 @@ def render_chat_page(snapshot: dict[str, Any]) -> None:
         _execute_chat_prompt(user_prompt)
 
 
-# --- Page 3: LangGraph Workflow Studio ---
+# --- Page 3: LangGraph Workflow Studio + n8n HITL Bridge (Step 35) ---
 
 
-def render_workflow_page() -> None:
+def render_workflow_page(snapshot: dict[str, Any]) -> None:
     render_hero(
         "LangGraph Workflow Studio",
-        "Automated multi-stage pipeline with self-verification and human-in-the-loop approval queue.",
-        chips=["StateGraph", "Auto-Verify & Retry", "Markdown Export"],
+        "Automated multi-stage pipeline with self-verification and human-in-the-loop n8n approval bridge.",
+        chips=["StateGraph", "Auto-Verify & Retry", "n8n HITL Bridge"],
     )
 
     wf = st.session_state.last_workflow
@@ -1246,6 +1252,8 @@ def render_workflow_page() -> None:
                 st.error(err)
             elif data:
                 st.session_state.last_workflow = data
+                st.session_state.wf_run_nonce += 1
+                st.session_state.wf_n8n_notice = None
                 invalidate_workspace_cache()
                 st.rerun()
 
@@ -1281,6 +1289,104 @@ def render_workflow_page() -> None:
                 st.markdown(f"{idx}. {step}")
         with tab_md:
             st.markdown(wf.get("report_markdown", ""))
+
+        # Step 35: Workflow Studio -> n8n Approval Bridge (HITL Safe)
+        st.divider()
+        with st.container(key="bento_wf_n8n_bridge"):
+            render_bento_card_header(
+                "🔗",
+                "Workflow -> n8n Approval Bridge",
+                "HITL Safe",
+                "Queue this generated report for your n8n webhook. It will wait in Approvals & Tasks until you click Approve & Execute.",
+            )
+
+            if st.session_state.wf_n8n_notice:
+                c_ok, c_rev = st.columns([4, 1])
+                with c_ok:
+                    st.success(st.session_state.wf_n8n_notice)
+                with c_rev:
+                    st.button(
+                        "Review Queue ->",
+                        key="wf_n8n_go_approvals",
+                        type="primary",
+                        width="stretch",
+                        on_click=set_page_cb,
+                        args=("Approvals & Checklists",),
+                    )
+
+            nonce = st.session_state.wf_run_nonce
+            default_title = (wf.get("report_title") or "Workflow Report").strip()[:160]
+            default_url = snapshot.get("n8n_webhook_url") or DEFAULT_N8N_URL
+
+            with st.form(f"wf_n8n_bridge_form_{nonce}"):
+                c_title, c_url = st.columns([1, 1])
+                with c_title:
+                    n8n_title = st.text_input(
+                        "Webhook Task Title",
+                        value=default_title,
+                        max_chars=160,
+                    )
+                with c_url:
+                    n8n_url = st.text_input(
+                        "Target n8n Webhook URL",
+                        value=default_url,
+                        max_chars=500,
+                    )
+
+                include_full_md = st.checkbox(
+                    "Include full Markdown report & action steps in JSON payload",
+                    value=True,
+                )
+                queue_n8n_clicked = st.form_submit_button(
+                    "🚀 Queue Report to n8n (HITL)",
+                    type="primary",
+                    width="stretch",
+                )
+
+            if queue_n8n_clicked:
+                clean_title = n8n_title.strip()
+                clean_url = n8n_url.strip()
+                if not clean_title:
+                    st.warning("Task title cannot be empty.")
+                else:
+                    message_text = (
+                        wf.get("summary")
+                        or wf.get("report_markdown")
+                        or clean_title
+                    ).strip()[:3900]
+
+                    extra_payload: dict[str, Any] = {
+                        "origin": "workflow_studio",
+                        "verification_passed": bool(wf.get("verification_passed", False)),
+                        "attempts": int(wf.get("attempts", 1)),
+                        "action_steps": list(wf.get("action_steps", []))[:25],
+                    }
+                    if include_full_md:
+                        extra_payload["report_markdown"] = str(
+                            wf.get("report_markdown", "")
+                        )[:7000]
+
+                    queued_task, q_err = call_backend(
+                        "POST",
+                        "/api/n8n/queue",
+                        payload={
+                            "title": clean_title,
+                            "message": message_text,
+                            "payload_json": json.dumps(extra_payload, ensure_ascii=False),
+                            "webhook_url": clean_url,
+                        },
+                        timeout=15,
+                    )
+                    if q_err:
+                        st.error(q_err)
+                    elif queued_task:
+                        wf.setdefault("queued_tasks", []).append(queued_task)
+                        st.session_state.wf_n8n_notice = (
+                            f"Queued n8n task #{queued_task.get('id')} ('{queued_task.get('title')}') "
+                            "with status 'pending_approval'. Approve it in Approvals & Tasks to send."
+                        )
+                        invalidate_workspace_cache()
+                        st.rerun()
 
         queued = wf.get("queued_tasks", [])
         if queued:
@@ -1689,9 +1795,10 @@ def render_approvals_page(snapshot: dict[str, Any]) -> None:
     with tab_webhook:
         with st.container(key="bento_webhook"):
             st.caption("Queue an external n8n or webhook POST request (requires approval before firing).")
+            default_wh_url = snapshot.get("n8n_webhook_url") or DEFAULT_N8N_URL
             with st.form("webhook_form", clear_on_submit=True):
                 wh_title = st.text_input("Task Title", placeholder="Send summary to n8n webhook")
-                wh_url = st.text_input("Webhook URL", placeholder="http://localhost:5678/webhook/solvemate")
+                wh_url = st.text_input("Webhook URL", placeholder=default_wh_url)
                 wh_json = st.text_area(
                     "JSON Payload",
                     value='{"source": "SolveMate AI", "message": "Hello from Command Center"}',
@@ -1946,7 +2053,7 @@ def main() -> None:
     elif active_page == "AI Chat":
         render_chat_page(snapshot)
     elif active_page == "AI Workflow":
-        render_workflow_page()
+        render_workflow_page(snapshot)
     elif active_page == "Vision Studio":
         render_vision_page(snapshot)
     elif active_page == "Python Sandbox":

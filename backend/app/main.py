@@ -1,5 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 5 — Vision + Voice Command Mode).
+FastAPI Backend Entry Point for SolveMate AI (Level 5 — Vision + Voice + HITL n8n Bridge).
 """
 
 import json
@@ -51,6 +51,10 @@ from backend.app.rag.pdf_rag import (
     list_documents,
 )
 from backend.app.tools.code_sandbox import execute_python_sandbox
+from backend.app.tools.n8n_tool import (
+    build_n8n_task_payload,
+    get_default_n8n_webhook_url,
+)
 from backend.app.tools.vision import (
     DEFAULT_VISION_PROMPT,
     MAX_IMAGE_BYTES,
@@ -275,6 +279,13 @@ class ManualTaskRequest(BaseModel):
     payload: dict[str, Any]
 
 
+class N8nQueueRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    message: str = Field(..., min_length=1, max_length=4000)
+    payload_json: str = Field(default="", max_length=12000)
+    webhook_url: str = Field(default="", max_length=500)
+
+
 class WorkflowResponse(BaseModel):
     report_title: str
     summary: str
@@ -354,6 +365,7 @@ def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[
         "vision_models": ollama_info["vision_models"],
         "vision_gemini_ready": has_gemini_api_key(),
         "voice": get_voice_capabilities(),
+        "n8n_webhook_url": get_default_n8n_webhook_url(),
         "ollama_online": ollama_info["ollama_online"],
         "sessions": list_sessions(),
         "tasks": list_tasks(),
@@ -700,6 +712,31 @@ def queue_manual_task(request: ManualTaskRequest) -> TaskItem:
         title=request.title,
         action_type=request.action_type,
         payload=request.payload,
+    )
+    return TaskItem(**task)
+
+
+@app.post("/api/n8n/queue", response_model=TaskItem, status_code=201, tags=["Automation"])
+def queue_n8n_task(request: N8nQueueRequest) -> TaskItem:
+    try:
+        clean_title, payload = build_n8n_task_payload(
+            title=request.title,
+            message=request.message,
+            payload_json=request.payload_json,
+            webhook_url=request.webhook_url,
+        )
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid payload_json: {exc.msg}",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    task = create_pending_task(
+        title=clean_title,
+        action_type="webhook_post",
+        payload=payload,
     )
     return TaskItem(**task)
 
