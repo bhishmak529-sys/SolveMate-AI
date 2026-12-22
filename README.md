@@ -2,7 +2,7 @@
 
 # SolveMate AI
 
-### Local-First, Multi-Modal AI Agent Workspace
+### Local-First, Multi-Modal AI Agent Workspace with HITL n8n Automation
 **Think · Research · Plan · Execute · Verify**
 
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
@@ -10,6 +10,7 @@
 [![Streamlit](https://img.shields.io/badge/Streamlit-Workspace%20UI-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://streamlit.io/)
 [![LangGraph](https://img.shields.io/badge/LangChain%20%2B%20LangGraph-Tool%20Agent-1C3C3C?style=for-the-badge)](https://www.langchain.com/)
 [![Ollama](https://img.shields.io/badge/Ollama-Local--First%20LLM-000000?style=for-the-badge)](https://ollama.com/)
+[![n8n](https://img.shields.io/badge/n8n-HITL%20Automation-EA4B71?style=for-the-badge&logo=n8n&logoColor=white)](https://n8n.io/)
 [![SQLite](https://img.shields.io/badge/SQLite-Local%20Persistence-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://www.sqlite.org/)
 [![Tests](https://img.shields.io/badge/Unit%20Tests-17%20Passing-2EA44F?style=for-the-badge)](#testing--verification)
 
@@ -31,7 +32,7 @@
 
 **SolveMate AI** is a modular, local-first AI agent workspace built on **FastAPI**, **Streamlit**, **LangChain / LangGraph**, and **SQLite**. It runs privately on local **Ollama** models by default while seamlessly supporting cloud acceleration (**Google Gemini** and **Groq**) for fast reasoning, vision analysis, and speech recognition.
 
-Instead of acting as a stateless chat wrapper, SolveMate AI enforces a disciplined **Think -> Tool-Call -> Verify -> Human-Approve** execution loop—unifying real-time SSE streaming, PDF RAG, sandboxed Python execution, multimodal vision/voice pipelines, and Human-in-the-Loop (HITL) n8n webhook automation inside a single workspace.
+Instead of acting as a stateless chat wrapper, SolveMate AI enforces a disciplined **Think -> Tool-Call -> Verify -> Human-Approve** execution loop—unifying real-time SSE streaming, PDF RAG, sandboxed Python execution, multimodal vision/voice pipelines, and Human-in-the-Loop (HITL) **n8n webhook automation** inside a single workspace.
 
 ---
 
