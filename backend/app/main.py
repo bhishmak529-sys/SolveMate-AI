@@ -29,6 +29,8 @@ from backend.app.automation.task_executor import (
 from backend.app.core.config import get_settings
 from backend.app.core.llm_factory import (
     DEFAULT_GEMINI_MODELS,
+    get_gemini_api_key,
+    get_groq_api_key,
     has_gemini_api_key,
     list_available_providers,
 )
@@ -70,6 +72,19 @@ def _format_sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _format_provider_error(exc: Exception, fallback_hint: str) -> str:
+    """Return a clean, key-scrubbed error summary for UI display."""
+    raw = " ".join(str(exc).split())
+    for secret in (get_gemini_api_key(), get_groq_api_key()):
+        if secret:
+            raw = raw.replace(secret, "[KEY]")
+    if len(raw) > 260:
+        raw = f"{raw[:257]}..."
+    if raw:
+        return f"{type(exc).__name__}: {raw} | {fallback_hint}"
+    return f"{type(exc).__name__} | {fallback_hint}"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -82,7 +97,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.8.2",
+    version="0.8.3",
     lifespan=lifespan,
 )
 
@@ -328,13 +343,13 @@ def analyze_uploaded_image(
     except Exception as exc:
         logger.exception("Error while running /api/vision/analyze")
         hint = (
-            "Internet aur GEMINI_API_KEY check karein, ya Offline (Ollama) select karein."
+            "AI Studio mein API key restriction/verification check karein, ya Offline (Ollama) select karein."
             if provider == "gemini"
             else "Ollama running aur local vision model check karein, ya Online (Gemini) select karein."
         )
         raise HTTPException(
             status_code=500,
-            detail=f"Vision analysis failed ({type(exc).__name__}). {hint}",
+            detail=f"Vision analysis failed — {_format_provider_error(exc, hint)}",
         ) from None
 
 
@@ -400,11 +415,12 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception:
+    except Exception as exc:
         logger.exception("Error while running /api/chat")
+        hint = "Selected provider ki API key/status check karein."
         raise HTTPException(
             status_code=500,
-            detail="Agent execution failed. Check that your selected provider/Ollama is running.",
+            detail=f"Agent execution failed — {_format_provider_error(exc, hint)}",
         ) from None
 
 
@@ -442,14 +458,10 @@ def chat_with_agent_stream(request: ChatRequest) -> StreamingResponse:
             yield _format_sse("error", {"detail": str(exc)})
         except Exception as exc:
             logger.exception("Error while running /api/chat/stream")
+            hint = "Selected provider ki API key/status check karein ya uvicorn logs dekhein."
             yield _format_sse(
                 "error",
-                {
-                    "detail": (
-                        f"Agent stream failed ({type(exc).__name__}). "
-                        "Check that your selected provider/Ollama is running and inspect uvicorn logs."
-                    )
-                },
+                {"detail": f"Agent stream failed — {_format_provider_error(exc, hint)}"},
             )
 
     return StreamingResponse(
