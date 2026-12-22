@@ -1,8 +1,10 @@
 """
-SolveMate AI — Level 4 Pro Command Center UI (Optimized Fast-Response Build).
-- Single /api/snapshot endpoint + 15s Streamlit cache (replaces 7-9 calls per click)
-- Persistent requests.Session() TCP keep-alive pool
-- Single-pass on_click/on_change callbacks (eliminates double reruns)
+SolveMate AI — Level 4 Next-Gen Bento Command Center UI.
+Features:
+- Instant Command Bar with 1-click prompt launchers
+- Elevated Bento Box Cards with capability tags & hover animations
+- Live Active Subsystems Matrix + Recent Activity panel
+- Single /api/snapshot cache + persistent HTTP pool + single-pass callbacks
 """
 
 import json
@@ -15,10 +17,13 @@ import streamlit as st
 from ui_components import (
     THEMES,
     inject_custom_css,
+    render_bento_card_header,
     render_brand_block,
+    render_capability_matrix,
     render_hero,
     render_kpi_grid,
     render_pipeline_stepper,
+    render_section_heading,
     render_status_card,
     status_badge_html,
 )
@@ -155,6 +160,13 @@ def init_session_state() -> None:
 
 def set_page_cb(page_name: str) -> None:
     st.session_state.active_page = page_name
+
+
+def launch_prompt_in_chat_cb(prompt_text: str) -> None:
+    st.session_state.active_session_id = None
+    st.session_state.messages = []
+    st.session_state.queued_prompt = prompt_text
+    st.session_state.active_page = "AI Chat"
 
 
 def load_session_into_chat(session_id: str) -> str | None:
@@ -439,7 +451,7 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
     return st.session_state.active_page
 
 
-# --- Page 1: Command Center Dashboard ---
+# --- Page 1: Next-Gen Bento Command Center Dashboard ---
 
 
 def render_dashboard_page(snapshot: dict[str, Any]) -> None:
@@ -447,7 +459,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     render_hero(
         "SolveMate Command Center",
         "Local-first multi-model AI agent workspace with LangGraph, Hybrid RAG, Python Sandbox & Human Approvals.",
-        chips=[active_model, "Level 4 Active", "Fast Cache ON"],
+        chips=[active_model, "Level 4 Pro", "Fast Cache ON"],
     )
 
     checklists = snapshot["checklists"]
@@ -465,67 +477,148 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
         ]
     )
 
+    # Instant Command Palette Bar
+    with st.container(key="bento_cmdbar"):
+        st.caption("⚡ INSTANT COMMAND BAR — ASK ANYTHING & JUMP STRAIGHT INTO EXECUTION")
+        with st.form("dash_cmd_form", clear_on_submit=True):
+            c_in, c_go = st.columns([5, 1])
+            with c_in:
+                quick_query = st.text_input(
+                    "Quick Command",
+                    placeholder="Ask SolveMate AI to research, calculate in Python, or plan your next milestone...",
+                    label_visibility="collapsed",
+                    max_chars=1000,
+                )
+            with c_go:
+                launch_cmd = st.form_submit_button("Launch ⚡", type="primary", width="stretch")
+
+        if launch_cmd and quick_query.strip():
+            launch_prompt_in_chat_cb(quick_query.strip())
+            st.rerun()
+
+        chip_cols = st.columns(4)
+        quick_chips = [
+            (
+                "🐍 Run Stats Check",
+                "Use Python sandbox to compute mean, median, and standard deviation of [72, 85, 90, 78, 94].",
+            ),
+            (
+                "🌐 FastAPI Updates",
+                "Search the web for the latest FastAPI best practices and share source links.",
+            ),
+            (
+                "📅 Study Pace Math",
+                "I have 150 pages left before 2027-01-15. How many days are left and pages per day needed?",
+            ),
+            (
+                "📄 Summarize Vault",
+                "Search my uploaded documents and give a structured summary of the key points.",
+            ),
+        ]
+        for idx, (lbl, prompt_val) in enumerate(quick_chips):
+            with chip_cols[idx]:
+                st.button(
+                    lbl,
+                    key=f"cmd_chip_{idx}",
+                    width="stretch",
+                    on_click=launch_prompt_in_chat_cb,
+                    args=(prompt_val,),
+                )
+
     col_left, col_right = st.columns([3, 2], gap="large")
 
     with col_left:
-        st.subheader("Quick Launch")
-        q1, q2 = st.columns(2)
+        render_section_heading("Quick Launch Modules")
+
+        q1, q2 = st.columns(2, gap="medium")
         with q1:
-            with st.container(border=True):
-                st.markdown("**💬 Multi-Model AI Chat**")
-                st.caption("Switch Ollama/Groq/Gemini live with tool calling, web search, RAG & Python sandbox.")
+            with st.container(key="bento_chat"):
+                render_bento_card_header(
+                    "💬",
+                    "Multi-Model AI Chat",
+                    "6 Tools",
+                    "Switch Ollama, Groq, or Gemini live with autonomous tool calling, web search, RAG & Python sandbox.",
+                )
                 st.button(
-                    "Open AI Chat",
+                    "Open AI Chat ->",
                     type="primary",
                     width="stretch",
                     on_click=set_page_cb,
                     args=("AI Chat",),
                 )
+
         with q2:
-            with st.container(border=True):
-                st.markdown("**⚡ LangGraph Workflow Studio**")
-                st.caption("Research -> Plan -> Verify pipeline with downloadable reports & approval queue.")
+            with st.container(key="bento_workflow"):
+                render_bento_card_header(
+                    "⚡",
+                    "LangGraph Studio",
+                    "4-Stage Graph",
+                    "Automated Research -> Plan -> Verify pipeline with auto-retry, markdown reports & approval queue.",
+                )
                 st.button(
-                    "Open Workflow Studio",
+                    "Open Workflow Studio ->",
                     width="stretch",
                     on_click=set_page_cb,
                     args=("AI Workflow",),
                 )
 
-        q3, q4 = st.columns(2)
+        q3, q4 = st.columns(2, gap="medium")
         with q3:
-            with st.container(border=True):
-                st.markdown("**🐍 Python Code Sandbox**")
-                st.caption("Run AST-validated Python scripts for math, statistics, and quick data checks safely.")
+            with st.container(key="bento_sandbox"):
+                render_bento_card_header(
+                    "🐍",
+                    "Python Code Sandbox",
+                    "AST Guard",
+                    "Run validated Python scripts inside a 5-second isolated subprocess for statistics, math & data checks.",
+                )
                 st.button(
-                    "Open Python Sandbox",
+                    "Open Python Sandbox ->",
                     width="stretch",
                     on_click=set_page_cb,
                     args=("Python Sandbox",),
                 )
+
         with q4:
-            with st.container(border=True):
-                st.markdown("**✓ Review Approval Queue**")
-                st.caption("Approve or reject queued markdown exports, checklists, and n8n webhooks.")
+            with st.container(key="bento_approvals"):
+                render_bento_card_header(
+                    "✓",
+                    "Approvals & Checklists",
+                    f"{pending_tasks} Pending" if pending_tasks else "HITL Gate",
+                    "Human-in-the-loop safety hub to inspect and approve file exports, checklists & n8n webhooks.",
+                )
                 st.button(
-                    "Open Approvals",
+                    "Open Approval Hub ->",
                     width="stretch",
                     on_click=set_page_cb,
                     args=("Approvals & Checklists",),
                 )
 
     with col_right:
-        st.subheader("Recent Activity")
-        recent_sessions = snapshot["sessions"][:4]
-        if not recent_sessions:
-            st.info("No recent chats yet. Start a conversation from AI Chat.")
-        else:
-            for sess in recent_sessions:
-                with st.container(border=True):
+        render_section_heading("Live Engine Stack")
+        is_online = snapshot["health"] is not None
+        with st.container(key="bento_stack"):
+            render_capability_matrix(
+                [
+                    ("Backend API", "Online" if is_online else "Offline", is_online),
+                    ("Auto-Router", "Active" if st.session_state.auto_route else "Manual", st.session_state.auto_route),
+                    ("Hybrid RAG", f"{len(snapshot['documents'])} Docs", len(snapshot["documents"]) > 0),
+                    ("AST Sandbox", "Ready", is_online),
+                    ("Consent Memory", f"{len(snapshot['memories'])} Saved", len(snapshot["memories"]) > 0),
+                    ("HITL Queue", f"{pending_tasks} Wait", pending_tasks == 0),
+                ]
+            )
+
+        render_section_heading("Recent Activity")
+        with st.container(key="bento_activity"):
+            recent_sessions = snapshot["sessions"][:4]
+            if not recent_sessions:
+                st.info("No recent chats yet. Use the Instant Command Bar above or open AI Chat.")
+            else:
+                for sess in recent_sessions:
                     c_info, c_btn = st.columns([4, 1])
                     with c_info:
-                        st.markdown(f"**{sess.get('title', 'Untitled Chat')[:45]}**")
-                        st.caption(f"Updated: {sess.get('updated_at', '')[:19].replace('T', ' ')} UTC")
+                        st.markdown(f"**{sess.get('title', 'Untitled Chat')[:42]}**")
+                        st.caption(f"{sess.get('updated_at', '')[:19].replace('T', ' ')} UTC")
                     with c_btn:
                         st.button(
                             "Open",
@@ -534,6 +627,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                             on_click=select_session_cb,
                             args=(sess["session_id"], True),
                         )
+                    st.divider()
 
 
 # --- Page 2: Advanced AI Chat ---
@@ -613,26 +707,36 @@ def render_chat_page() -> None:
         st.caption("TRY A QUICK PROMPT")
         starters = [
             (
-                "🐍 Python Sandbox Stats",
+                "🐍",
+                "Python Sandbox Stats",
+                "Sandbox",
                 "Use Python sandbox to calculate mean, median, and standard deviation of [42, 55, 63, 71, 89, 94].",
             ),
             (
-                "🌐 Live Web Research",
+                "🌐",
+                "Live Web Research",
+                "Web",
                 "Search the web for the latest FastAPI release highlights and share source links.",
             ),
             (
-                "📅 Deadline & Pace",
+                "📅",
+                "Deadline & Pace",
+                "Planner",
                 "I have 120 pages left before 2027-01-10. How many days are left and how many pages per day should I study?",
             ),
         ]
-        cols = st.columns(3)
-        for idx, (card_title, card_prompt) in enumerate(starters):
+        cols = st.columns(3, gap="medium")
+        for idx, (icon, card_title, tag, card_prompt) in enumerate(starters):
             with cols[idx]:
-                with st.container(border=True):
-                    st.markdown(f"**{card_title}**")
-                    st.caption(card_prompt[:88] + ("..." if len(card_prompt) > 88 else ""))
+                with st.container(key=f"bento_starter_{idx}"):
+                    render_bento_card_header(
+                        icon,
+                        card_title,
+                        tag,
+                        card_prompt[:92] + ("..." if len(card_prompt) > 92 else ""),
+                    )
                     st.button(
-                        "Run Prompt",
+                        "Run Prompt ->",
                         key=f"starter_{idx}",
                         width="stretch",
                         on_click=queue_prompt_cb,
@@ -678,7 +782,7 @@ def render_workflow_page() -> None:
         queued_count=len(wf.get("queued_tasks", [])) if wf else 0,
     )
 
-    with st.container(border=True):
+    with st.container(key="bento_wf_input"):
         goal = st.text_area(
             "Define your goal or complex problem",
             placeholder="Example: Create a 2-week Python and DSA interview preparation plan for a college student.",
@@ -815,7 +919,7 @@ def render_sandbox_page() -> None:
                 args=(snippet,),
             )
 
-    with st.container(border=True):
+    with st.container(key="bento_sb_editor"):
         code_input = st.text_area(
             "Python Script",
             key="sandbox_code",
@@ -836,7 +940,7 @@ def render_sandbox_page() -> None:
 
     res = st.session_state.sandbox_result
     if res:
-        with st.container(border=True):
+        with st.container(key="bento_sb_output"):
             if res.get("success"):
                 st.success("Execution Succeeded")
                 st.code(res.get("stdout") or "(No printed output)", language="text")
@@ -877,7 +981,7 @@ def render_approvals_page(snapshot: dict[str, Any]) -> None:
             for task in filtered:
                 tid = task["id"]
                 status = task["status"]
-                with st.container(border=True):
+                with st.container(key=f"bento_task_{tid}"):
                     st.markdown(
                         f"**#{tid} · {task['title']}** &nbsp; `{task['action_type']}` &nbsp; "
                         + status_badge_html(status),
@@ -935,7 +1039,7 @@ def render_approvals_page(snapshot: dict[str, Any]) -> None:
 
             for item in items:
                 cid = item["id"]
-                with st.container(border=True):
+                with st.container(key=f"bento_chk_{cid}"):
                     col_chk, col_del = st.columns([6, 1])
                     with col_chk:
                         st.checkbox(
@@ -955,39 +1059,40 @@ def render_approvals_page(snapshot: dict[str, Any]) -> None:
                         )
 
     with tab_webhook:
-        st.caption("Queue an external n8n or webhook POST request (requires approval before firing).")
-        with st.form("webhook_form", clear_on_submit=True):
-            wh_title = st.text_input("Task Title", placeholder="Send summary to n8n webhook")
-            wh_url = st.text_input("Webhook URL", placeholder="http://localhost:5678/webhook/solvemate")
-            wh_json = st.text_area(
-                "JSON Payload",
-                value='{"source": "SolveMate AI", "message": "Hello from Command Center"}',
-                height=110,
-            )
-            if st.form_submit_button("Queue Webhook for Approval", type="primary"):
-                try:
-                    parsed_data = json.loads(wh_json)
-                except json.JSONDecodeError as exc:
-                    st.error(f"Invalid JSON: {exc}")
-                else:
-                    if not wh_title.strip() or not wh_url.strip():
-                        st.warning("Title and URL are required.")
+        with st.container(key="bento_webhook"):
+            st.caption("Queue an external n8n or webhook POST request (requires approval before firing).")
+            with st.form("webhook_form", clear_on_submit=True):
+                wh_title = st.text_input("Task Title", placeholder="Send summary to n8n webhook")
+                wh_url = st.text_input("Webhook URL", placeholder="http://localhost:5678/webhook/solvemate")
+                wh_json = st.text_area(
+                    "JSON Payload",
+                    value='{"source": "SolveMate AI", "message": "Hello from Command Center"}',
+                    height=110,
+                )
+                if st.form_submit_button("Queue Webhook for Approval", type="primary"):
+                    try:
+                        parsed_data = json.loads(wh_json)
+                    except json.JSONDecodeError as exc:
+                        st.error(f"Invalid JSON: {exc}")
                     else:
-                        _, q_err = call_backend(
-                            "POST",
-                            "/api/tasks",
-                            payload={
-                                "title": wh_title.strip(),
-                                "action_type": "webhook_post",
-                                "payload": {"url": wh_url.strip(), "data": parsed_data},
-                            },
-                            timeout=15,
-                        )
-                        if q_err:
-                            st.error(q_err)
+                        if not wh_title.strip() or not wh_url.strip():
+                            st.warning("Title and URL are required.")
                         else:
-                            invalidate_workspace_cache()
-                            st.success("Queued! Open the Approval Queue tab to approve and execute.")
+                            _, q_err = call_backend(
+                                "POST",
+                                "/api/tasks",
+                                payload={
+                                    "title": wh_title.strip(),
+                                    "action_type": "webhook_post",
+                                    "payload": {"url": wh_url.strip(), "data": parsed_data},
+                                },
+                                timeout=15,
+                            )
+                            if q_err:
+                                st.error(q_err)
+                            else:
+                                invalidate_workspace_cache()
+                                st.success("Queued! Open the Approval Queue tab to approve and execute.")
 
 
 # --- Page 6: Quick Task Planner ---
@@ -1000,7 +1105,7 @@ def render_planner_page() -> None:
         chips=["Pydantic Schema", "Quality Gate"],
     )
 
-    with st.container(border=True):
+    with st.container(key="bento_planner_in"):
         problem_text = st.text_area(
             "Describe your problem",
             placeholder="Example: I have exams in 3 weeks with 4 tough subjects and keep getting distracted...",
@@ -1025,7 +1130,7 @@ def render_planner_page() -> None:
         plan = data.get("plan", {})
         quality_issues = data.get("quality_issues", [])
 
-        with st.container(border=True):
+        with st.container(key="bento_planner_out"):
             st.markdown(f"### Analysis · `{plan.get('category', 'general').upper()}`")
             st.write(plan.get("problem_summary", ""))
 
@@ -1055,7 +1160,7 @@ def render_documents_page(snapshot: dict[str, Any]) -> None:
         chips=["nomic-embed-text", "SQLite Vector Store", "100% Private"],
     )
 
-    with st.container(border=True):
+    with st.container(key="bento_rag_upload"):
         uploaded_file = st.file_uploader("Upload a document (max 10 MB)", type=["pdf", "txt", "md"])
         if uploaded_file is not None:
             if st.button("⚡ Upload & Index Document", type="primary"):
@@ -1080,7 +1185,7 @@ def render_documents_page(snapshot: dict[str, Any]) -> None:
                     )
                     st.rerun()
 
-    st.subheader("Indexed Files")
+    render_section_heading("Indexed Files")
     docs = snapshot["documents"]
     if not docs:
         st.info("Your Knowledge Vault is empty. Upload a PDF or notes file above.")
@@ -1088,7 +1193,7 @@ def render_documents_page(snapshot: dict[str, Any]) -> None:
 
     for doc in docs:
         doc_id = doc.get("id")
-        with st.container(border=True):
+        with st.container(key=f"bento_doc_{doc_id}"):
             info_col, btn_col = st.columns([5, 1])
             with info_col:
                 st.markdown(f"**📄 `{doc.get('filename', '')}`**")
@@ -1117,7 +1222,7 @@ def render_memory_page(snapshot: dict[str, Any]) -> None:
         chips=["Consent Guarded", "Local SQLite", "Full Control"],
     )
 
-    with st.container(border=True):
+    with st.container(key="bento_mem_form"):
         st.subheader("Add or Update Preference")
         with st.form("add_memory_form", clear_on_submit=True):
             col1, col2 = st.columns([2, 1])
@@ -1165,7 +1270,7 @@ def render_memory_page(snapshot: dict[str, Any]) -> None:
                         st.success(f"Saved preference `{memory_key.strip().lower()}`.")
                         st.rerun()
 
-    st.subheader("Active Preferences")
+    render_section_heading("Active Preferences")
     memories = snapshot["memories"]
     if not memories:
         st.info("No saved memories yet.")
@@ -1173,7 +1278,7 @@ def render_memory_page(snapshot: dict[str, Any]) -> None:
 
     for item in memories:
         mem_id = item.get("id")
-        with st.container(border=True):
+        with st.container(key=f"bento_mem_{mem_id}"):
             info_col, btn_col = st.columns([5, 1])
             with info_col:
                 st.markdown(
