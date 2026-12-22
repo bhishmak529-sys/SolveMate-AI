@@ -1,5 +1,5 @@
 """
-Main Tool-Calling Agent for SolveMate AI (Level 5 — Multi-Model, Sandbox & Live SSE Streaming).
+Main Tool-Calling Agent for SolveMate AI (Level 5 — Multi-Model, Sandbox, n8n & Live SSE Streaming).
 """
 
 import logging
@@ -26,6 +26,7 @@ from backend.app.memory.database import (
 from backend.app.rag.pdf_rag import RAG_TOOLS
 from backend.app.tools.basic_tools import BASIC_TOOLS
 from backend.app.tools.code_sandbox import SANDBOX_TOOLS
+from backend.app.tools.n8n_tool import queue_n8n_webhook
 from backend.app.tools.web_search import WEB_TOOLS
 
 logging.basicConfig(
@@ -34,12 +35,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("solvemate.main_agent")
 
-ALL_TOOLS = BASIC_TOOLS + WEB_TOOLS + RAG_TOOLS + SANDBOX_TOOLS
+ALL_TOOLS = BASIC_TOOLS + WEB_TOOLS + RAG_TOOLS + SANDBOX_TOOLS + [queue_n8n_webhook]
 
 BASE_SYSTEM_PROMPT = (
     "You are SolveMate AI, a practical, honest problem-solving agent. "
     "Use the available tools whenever exact math, dates, deadlines, online facts, "
-    "uploaded document lookups, or Python calculations are needed.\n\n"
+    "uploaded document lookups, Python calculations, or n8n automation queues are needed.\n\n"
     "Rules:\n"
     "1. Call get_current_datetime for today's date or time.\n"
     "2. Call days_until_deadline with YYYY-MM-DD for countdowns.\n"
@@ -47,8 +48,11 @@ BASE_SYSTEM_PROMPT = (
     "4. Call web_search for up-to-date online information and include source URLs from results.\n"
     "5. Call search_documents when the user asks about uploaded PDFs, notes, or files.\n"
     "6. Call run_python_sandbox for statistics, data processing, or verifying short Python code (always use print()).\n"
-    "7. Use earlier messages in this conversation to understand follow-up questions.\n"
-    "8. Never invent URLs, document quotes, or external actions."
+    "7. Call queue_n8n_webhook ONLY when the user explicitly asks to send a summary, alert, reminder, report, or JSON data to n8n/webhook. "
+    "Leave webhook_url empty unless the user provides a specific URL. "
+    "Always inform the user that the task is saved with status 'pending_approval' (not sent yet) and they need to approve it in 'Approvals & Tasks'.\n"
+    "8. Use earlier messages in this conversation to understand follow-up questions.\n"
+    "9. Never invent URLs, document quotes, or claim an external webhook was already executed."
 )
 
 
