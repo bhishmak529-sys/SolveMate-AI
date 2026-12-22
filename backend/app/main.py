@@ -1,5 +1,5 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model & Python Sandbox).
+FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model, Python Sandbox & Fast Snapshot).
 """
 
 import logging
@@ -65,7 +65,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.6.0",
+    version="0.6.1",
     lifespan=lifespan,
 )
 
@@ -229,8 +229,36 @@ def health_check() -> HealthResponse:
 
 
 @app.get("/api/models", tags=["System"])
-def get_available_models() -> dict[str, Any]:
-    return list_available_providers()
+def get_available_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
+    return list_available_providers(force_refresh=refresh)
+
+
+@app.get("/api/snapshot", tags=["System"])
+def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[str, Any]:
+    return {
+        "health": {
+            "status": "ok",
+            "app_name": settings.app_name,
+            "environment": settings.app_env,
+            "model": settings.ollama_model,
+            "ollama_base_url": settings.ollama_base_url,
+        },
+        "models": list_available_providers(force_refresh=refresh_models),
+        "sessions": list_sessions(),
+        "tasks": list_tasks(),
+        "documents": list_documents(),
+        "memories": list_user_memories(),
+        "checklists": [
+            {
+                "id": item["id"],
+                "project_name": item["project_name"],
+                "item_text": item["item_text"],
+                "is_done": bool(item["is_done"]),
+                "created_at": item["created_at"],
+            }
+            for item in list_checklists()
+        ],
+    }
 
 
 # --- Code Sandbox Endpoint ---

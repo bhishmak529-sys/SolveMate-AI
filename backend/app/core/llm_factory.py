@@ -1,10 +1,11 @@
 """
-Dynamic Multi-Model LLM Factory & Smart Auto-Router (Level 4).
-Supports all local Ollama models (auto-detected) plus optional Groq and Gemini APIs.
+Dynamic Multi-Model LLM Factory & Smart Auto-Router (Level 4 — Cached & Fast).
+Supports all local Ollama models (cached) plus optional Groq and Gemini APIs.
 """
 
 import logging
 import os
+import time
 from typing import Any
 
 import requests
@@ -13,6 +14,9 @@ from langchain_ollama import ChatOllama
 from backend.app.core.config import get_settings
 
 logger = logging.getLogger("solvemate.llm_factory")
+
+_OLLAMA_CACHE_TTL_SECONDS = 30.0
+_ollama_models_cache: dict[str, Any] = {"ts": 0.0, "models": None}
 
 CODE_KEYWORDS = (
     "code",
@@ -46,33 +50,45 @@ DEFAULT_GEMINI_MODELS = [
 ]
 
 
-def list_ollama_models() -> list[str]:
-    """Fetch all locally installed Ollama models from /api/tags."""
+def list_ollama_models(force_refresh: bool = False) -> list[str]:
+    """Fetch locally installed Ollama models with a 30s in-memory cache."""
+    now = time.monotonic()
+    cached = _ollama_models_cache.get("models")
+    if (
+        not force_refresh
+        and cached is not None
+        and (now - float(_ollama_models_cache.get("ts", 0.0))) < _OLLAMA_CACHE_TTL_SECONDS
+    ):
+        return list(cached)
+
     settings = get_settings()
     url = f"{settings.ollama_base_url.rstrip('/')}/api/tags"
     try:
-        resp = requests.get(url, timeout=3)
+        resp = requests.get(url, timeout=1.2)
         resp.raise_for_status()
         models = [
             str(item.get("name", "")).strip()
             for item in resp.json().get("models", [])
             if item.get("name")
         ]
-        # Exclude embedding-only models from chat list
         chat_models = [m for m in models if "embed" not in m.lower()]
-        return chat_models or [settings.ollama_model]
+        resolved = chat_models or [settings.ollama_model]
     except Exception as exc:
         logger.warning("Could not query Ollama /api/tags (%s); using default model.", exc)
-        return [settings.ollama_model]
+        resolved = [settings.ollama_model]
+
+    _ollama_models_cache["ts"] = now
+    _ollama_models_cache["models"] = resolved
+    return list(resolved)
 
 
-def list_available_providers() -> dict[str, Any]:
+def list_available_providers(force_refresh: bool = False) -> dict[str, Any]:
     """Return available local and cloud providers with configured status."""
     settings = get_settings()
     return {
         "default_provider": "ollama",
         "default_model": settings.ollama_model,
-        "ollama_models": list_ollama_models(),
+        "ollama_models": list_ollama_models(force_refresh=force_refresh),
         "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
         "groq_models": DEFAULT_GROQ_MODELS,
         "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
@@ -115,6 +131,7 @@ def get_chat_model(
             base_url=settings.ollama_base_url,
             temperature=temperature,
             num_ctx=settings.ollama_num_ctx,
+            keep_alive="15m",
         )
         return llm, "ollama", resolved_model
 
@@ -157,16 +174,3 @@ def get_chat_model(
         return llm, "gemini", resolved_model
 
     raise ValueError(f"Unsupported provider: '{clean_provider}'. Use ollama, groq, or gemini.")
-
-
-if __name__ == "__main__":
-    info = list_available_providers()
-    print("=== SolveMate AI: LLM Factory Check ===")
-    print("Providers :", info)
-    picked = select_auto_model(
-        "Write a Python function to reverse a linked list",
-        info["ollama_models"],
-        info["default_model"],
-    )
-    print("Auto-Routed Code Model:", picked)
-    print("=======================================")
