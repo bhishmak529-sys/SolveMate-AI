@@ -1,5 +1,5 @@
 """
-Automated verification tests for SolveMate AI (API, Memory Consent, Automation & Tools).
+Automated verification tests for SolveMate AI (Level 4 Complete).
 Runs against an isolated temporary SQLite database.
 """
 
@@ -28,12 +28,27 @@ class TestSolveMateAPI(unittest.TestCase):
         cls.client_cm.__exit__(None, None, None)
         _TEMP_DIR.cleanup()
 
-    def test_health_endpoint(self) -> None:
+    def test_health_and_models_endpoints(self) -> None:
         res = self.client.get("/health")
         self.assertEqual(res.status_code, 200)
-        body = res.json()
-        self.assertEqual(body["status"], "ok")
-        self.assertIn("model", body)
+        self.assertEqual(res.json()["status"], "ok")
+
+        models_res = self.client.get("/api/models")
+        self.assertEqual(models_res.status_code, 200)
+        body = models_res.json()
+        self.assertIn("ollama_models", body)
+        self.assertIn("default_model", body)
+
+    def test_python_sandbox_endpoint(self) -> None:
+        safe = self.client.post("/api/sandbox/run", json={"code": "print(6 * 7)"})
+        self.assertEqual(safe.status_code, 200)
+        self.assertTrue(safe.json()["success"])
+        self.assertEqual(safe.json()["stdout"].strip(), "42")
+
+        blocked = self.client.post("/api/sandbox/run", json={"code": "import os\nprint(os.getcwd())"})
+        self.assertEqual(blocked.status_code, 200)
+        self.assertFalse(blocked.json()["success"])
+        self.assertIn("Blocked import", blocked.json()["error"])
 
     def test_memory_consent_and_crud(self) -> None:
         denied = self.client.post(

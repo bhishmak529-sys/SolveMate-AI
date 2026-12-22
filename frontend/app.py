@@ -1,6 +1,7 @@
 """
-SolveMate AI — Level 3 Complete Streamlit Frontend
-(Chat, Planner, Multi-Step Workflow, Human Approvals & Checklists, RAG, Memory).
+SolveMate AI — Level 4 Pro Command Center UI.
+Includes: Multi-Model Engine, Auto-Router, Python Sandbox Playground,
+LangGraph Workflow Studio, Approvals & Checklists, Hybrid RAG, and Memory.
 """
 
 import json
@@ -10,17 +11,29 @@ from typing import Any
 import requests
 import streamlit as st
 
+from ui_components import (
+    THEMES,
+    inject_custom_css,
+    render_brand_block,
+    render_hero,
+    render_kpi_grid,
+    render_pipeline_stepper,
+    render_status_card,
+    status_badge_html,
+)
+
 BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
 REQUEST_TIMEOUT_SECONDS = 180
 
 st.set_page_config(
-    page_title="SolveMate AI",
+    page_title="SolveMate AI · Command Center",
+    page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 
-# --- Backend API Helpers ---
+# --- Backend API Layer ---
 
 
 def call_backend(
@@ -42,7 +55,7 @@ def call_backend(
         response.raise_for_status()
         return response.json(), None
     except requests.exceptions.ConnectionError:
-        return None, "Cannot connect to FastAPI backend. Make sure uvicorn is running."
+        return None, "Cannot connect to FastAPI backend. Start uvicorn on port 8000."
     except requests.exceptions.Timeout:
         return None, f"Request timed out after {timeout}s. Check Ollama."
     except requests.exceptions.HTTPError as exc:
@@ -57,13 +70,74 @@ def call_backend(
         return None, f"Unexpected network error: {exc}"
 
 
+def fetch_workspace_snapshot() -> dict[str, Any]:
+    health, health_err = call_backend("GET", "/health", timeout=4)
+    default_models = {
+        "default_provider": "ollama",
+        "default_model": "qwen3:4b",
+        "ollama_models": ["qwen3:4b"],
+        "groq_configured": False,
+        "groq_models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        "gemini_configured": False,
+        "gemini_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+    }
+    if not health:
+        return {
+            "health": None,
+            "health_err": health_err,
+            "models": default_models,
+            "sessions": [],
+            "tasks": [],
+            "documents": [],
+            "memories": [],
+            "checklists": [],
+        }
+
+    models_info, _ = call_backend("GET", "/api/models", timeout=5)
+    sessions, _ = call_backend("GET", "/api/sessions", timeout=6)
+    tasks, _ = call_backend("GET", "/api/tasks", timeout=6)
+    docs, _ = call_backend("GET", "/api/documents", timeout=6)
+    memories, _ = call_backend("GET", "/api/memories", timeout=6)
+    checklists, _ = call_backend("GET", "/api/checklists", timeout=6)
+
+    return {
+        "health": health,
+        "health_err": None,
+        "models": models_info or default_models,
+        "sessions": sessions or [],
+        "tasks": tasks or [],
+        "documents": docs or [],
+        "memories": memories or [],
+        "checklists": checklists or [],
+    }
+
+
+# --- Session State ---
+
+
 def init_session_state() -> None:
-    if "active_session_id" not in st.session_state:
-        st.session_state.active_session_id = None
-    if "messages" not in st.session_state:
-        st.session_state.messages = []
-    if "last_workflow" not in st.session_state:
-        st.session_state.last_workflow = None
+    defaults: dict[str, Any] = {
+        "active_page": "Command Center",
+        "ui_theme": "Obsidian Crimson",
+        "selected_provider": "ollama",
+        "selected_model": "qwen3:4b",
+        "auto_route": True,
+        "active_session_id": None,
+        "messages": [],
+        "last_workflow": None,
+        "queued_prompt": None,
+        "sandbox_code": (
+            "import statistics\n"
+            "scores = [78, 84, 91, 88, 95, 82]\n"
+            "print('Count :', len(scores))\n"
+            "print('Mean  :', round(statistics.mean(scores), 2))\n"
+            "print('Median:', statistics.median(scores))\n"
+        ),
+        "sandbox_result": None,
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
 
 
 def load_session_into_chat(session_id: str) -> str | None:
@@ -88,90 +162,155 @@ def start_new_chat() -> None:
     st.session_state.messages = []
 
 
-# --- UI Rendering Helpers ---
+def build_chat_transcript_md(messages: list[dict[str, Any]]) -> str:
+    lines = ["# SolveMate AI — Chat Transcript\n"]
+    for msg in messages:
+        role = "User" if msg["role"] == "user" else "SolveMate AI"
+        lines.append(f"## {role}\n\n{msg['content']}\n")
+    return "\n".join(lines)
+
+
+# --- Shared UI Helpers ---
 
 
 def render_execution_steps(steps: list[dict[str, Any]]) -> None:
     if not steps:
         return
 
-    with st.expander(f"Agent Execution Steps ({len(steps)})", expanded=False):
+    tool_names = [s.get("tool_name", "") for s in steps if s.get("step_type") == "tool_call"]
+    label_suffix = f" · {', '.join(tool_names)}" if tool_names else ""
+
+    with st.expander(f"⚡ Agent Execution Trace ({len(steps)} events{label_suffix})", expanded=False):
         for step in steps:
             step_type = step.get("step_type", "")
             tool_name = step.get("tool_name", "unknown")
             detail = step.get("detail", "")
 
             if step_type == "tool_call":
-                st.markdown(f"**Call -> `{tool_name}`**")
+                st.markdown(f"**Tool Call -> `{tool_name}`**")
                 st.code(detail, language="text")
             elif step_type == "tool_result":
-                st.markdown(f"**Result <- `{tool_name}`**")
+                st.markdown(f"**Tool Result <- `{tool_name}`**")
                 st.info(detail)
 
 
-def render_sidebar() -> str:
-    with st.sidebar:
-        st.title("SolveMate AI")
-        st.caption("Think. Research. Plan. Execute. Verify.")
-        st.divider()
+# --- Sidebar Navigation & Model Engine ---
 
-        page = st.radio(
-            "Navigation",
-            options=[
-                "AI Chat",
-                "AI Workflow",
+
+def render_sidebar(snapshot: dict[str, Any]) -> str:
+    pending_count = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
+    models_info = snapshot["models"]
+
+    with st.sidebar:
+        render_brand_block()
+
+        nav_items = [
+            ("Command Center", "⌘  Command Center"),
+            ("AI Chat", "💬  AI Chat"),
+            ("AI Workflow", "⚡  Workflow Studio"),
+            ("Python Sandbox", "🐍  Python Sandbox"),
+            (
                 "Approvals & Checklists",
-                "Task Planner",
-                "Documents (RAG)",
-                "Memory Management",
-            ],
+                f"✓  Approvals ({pending_count})" if pending_count else "✓  Approvals & Tasks",
+            ),
+            ("Task Planner", "🧭  Quick Planner"),
+            ("Documents (RAG)", f"📄  Knowledge Vault ({len(snapshot['documents'])})"),
+            ("Memory Management", f"🧠  Memory ({len(snapshot['memories'])})"),
+        ]
+
+        st.caption("WORKSPACE")
+        for key, label in nav_items:
+            is_active = st.session_state.active_page == key
+            if st.button(
+                label,
+                key=f"nav_{key}",
+                type="primary" if is_active else "secondary",
+                width="stretch",
+            ):
+                st.session_state.active_page = key
+                st.rerun()
+
+        st.divider()
+        st.caption("AI MODEL ENGINE")
+        providers = ["ollama", "groq", "gemini"]
+        prov_idx = providers.index(st.session_state.selected_provider) if st.session_state.selected_provider in providers else 0
+        chosen_provider = st.selectbox(
+            "Provider",
+            options=providers,
+            index=prov_idx,
+            format_func=lambda p: (
+                "Ollama (Local)" if p == "ollama"
+                else (f"Groq ({'Ready' if models_info.get('groq_configured') else 'Needs Key'})" if p == "groq"
+                      else f"Gemini ({'Ready' if models_info.get('gemini_configured') else 'Needs Key'})")
+            ),
+            label_visibility="collapsed",
+        )
+        st.session_state.selected_provider = chosen_provider
+
+        if chosen_provider == "ollama":
+            model_options = models_info.get("ollama_models") or ["qwen3:4b"]
+        elif chosen_provider == "groq":
+            model_options = models_info.get("groq_models") or ["llama-3.3-70b-versatile"]
+        else:
+            model_options = models_info.get("gemini_models") or ["gemini-2.5-flash"]
+
+        if st.session_state.selected_model not in model_options:
+            st.session_state.selected_model = model_options[0]
+
+        st.session_state.selected_model = st.selectbox(
+            "Model",
+            options=model_options,
+            index=model_options.index(st.session_state.selected_model),
+            label_visibility="collapsed",
         )
 
-        st.divider()
-        st.subheader("System Status")
-        health, health_err = call_backend("GET", "/health", timeout=5)
-        if health:
-            st.success(f"Backend: {health.get('status', 'ok').upper()}")
-            st.caption(f"Model: `{health.get('model', 'unknown')}`")
-            st.caption(f"API: `{BACKEND_URL}`")
-        else:
-            st.error(health_err or "Backend unavailable")
+        if chosen_provider == "ollama":
+            st.session_state.auto_route = st.toggle(
+                "Auto-Route Code Queries",
+                value=st.session_state.auto_route,
+                help="Automatically switches to an installed local coding model when you ask coding questions.",
+            )
 
-        if page == "AI Chat":
+        if st.session_state.active_page == "AI Chat":
             st.divider()
-            st.subheader("Chat Sessions")
-
-            if st.button("+ New Chat", type="primary", width="stretch"):
+            st.caption("CHAT SESSIONS")
+            if st.button("+ New Conversation", type="primary", width="stretch"):
                 start_new_chat()
                 st.rerun()
 
-            sessions, sess_err = call_backend("GET", "/api/sessions", timeout=10)
-            if sess_err:
-                st.caption(f"Could not load sessions: {sess_err}")
-            elif not sessions:
-                st.caption("No saved chats yet.")
+            search_q = st.text_input(
+                "Filter sessions",
+                placeholder="Search chats...",
+                label_visibility="collapsed",
+            ).strip().lower()
+
+            sessions = snapshot["sessions"]
+            if search_q:
+                sessions = [s for s in sessions if search_q in s.get("title", "").lower()]
+
+            if not sessions:
+                st.caption("No matching sessions.")
             else:
-                for sess in sessions[:15]:
+                for sess in sessions[:12]:
                     sid = sess.get("session_id", "")
                     raw_title = sess.get("title", "Untitled Chat").strip()
-                    label = raw_title if len(raw_title) <= 32 else f"{raw_title[:29]}..."
-                    is_active = sid == st.session_state.active_session_id
+                    short_title = raw_title if len(raw_title) <= 28 else f"{raw_title[:25]}..."
+                    is_curr = sid == st.session_state.active_session_id
 
                     if st.button(
-                        label,
-                        key=f"session_btn_{sid}",
-                        type="primary" if is_active else "secondary",
+                        short_title,
+                        key=f"sess_{sid}",
+                        type="primary" if is_curr else "secondary",
                         width="stretch",
                     ):
-                        load_err = load_session_into_chat(sid)
-                        if load_err:
-                            st.error(load_err)
+                        err = load_session_into_chat(sid)
+                        if err:
+                            st.error(err)
                         else:
                             st.rerun()
 
             if st.session_state.active_session_id:
-                st.divider()
-                if st.button("Delete Current Chat", width="stretch"):
+                if st.button("🗑 Delete Active Chat", width="stretch"):
                     _, del_err = call_backend(
                         "DELETE",
                         f"/api/sessions/{st.session_state.active_session_id}",
@@ -184,171 +323,471 @@ def render_sidebar() -> str:
                         st.rerun()
 
         st.divider()
-        st.caption("Level 3 active: LangGraph Workflow, Approvals, RAG & Memory.")
+        st.caption("APPEARANCE")
+        chosen_theme = st.selectbox(
+            "Theme",
+            options=list(THEMES.keys()),
+            index=list(THEMES.keys()).index(st.session_state.ui_theme),
+            label_visibility="collapsed",
+        )
+        if chosen_theme != st.session_state.ui_theme:
+            st.session_state.ui_theme = chosen_theme
+            st.rerun()
 
-    return page
+        render_status_card(snapshot["health"], snapshot["health_err"], BACKEND_URL)
+
+    return st.session_state.active_page
+
+
+# --- Page 1: Command Center Dashboard ---
+
+
+def render_dashboard_page(snapshot: dict[str, Any]) -> None:
+    active_model = f"{st.session_state.selected_provider}:{st.session_state.selected_model}"
+    render_hero(
+        "SolveMate Command Center",
+        "Local-first multi-model AI agent workspace with LangGraph, Hybrid RAG, Python Sandbox & Human Approvals.",
+        chips=[active_model, "Level 4 Active", "AST Sandbox"],
+    )
+
+    checklists = snapshot["checklists"]
+    done_items = sum(1 for c in checklists if c.get("is_done"))
+    total_items = len(checklists)
+    pct_done = int((done_items / total_items) * 100) if total_items else 0
+    pending_tasks = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
+
+    render_kpi_grid(
+        [
+            ("Saved Sessions", str(len(snapshot["sessions"])), "Persistent SQLite chats"),
+            ("Knowledge Docs", str(len(snapshot["documents"])), "Indexed for hybrid RAG"),
+            ("Pending Approvals", str(pending_tasks), "Awaiting human review"),
+            ("Checklist Progress", f"{pct_done}%", f"{done_items}/{total_items} tasks completed"),
+        ]
+    )
+
+    col_left, col_right = st.columns([3, 2], gap="large")
+
+    with col_left:
+        st.subheader("Quick Launch")
+        q1, q2 = st.columns(2)
+        with q1:
+            with st.container(border=True):
+                st.markdown("**💬 Multi-Model AI Chat**")
+                st.caption("Switch Ollama/Groq/Gemini live with tool calling, web search, RAG & Python sandbox.")
+                if st.button("Open AI Chat", type="primary", width="stretch"):
+                    st.session_state.active_page = "AI Chat"
+                    st.rerun()
+        with q2:
+            with st.container(border=True):
+                st.markdown("**⚡ LangGraph Workflow Studio**")
+                st.caption("Research -> Plan -> Verify pipeline with downloadable reports & approval queue.")
+                if st.button("Open Workflow Studio", width="stretch"):
+                    st.session_state.active_page = "AI Workflow"
+                    st.rerun()
+
+        q3, q4 = st.columns(2)
+        with q3:
+            with st.container(border=True):
+                st.markdown("**🐍 Python Code Sandbox**")
+                st.caption("Run AST-validated Python scripts for math, statistics, and quick data checks safely.")
+                if st.button("Open Python Sandbox", width="stretch"):
+                    st.session_state.active_page = "Python Sandbox"
+                    st.rerun()
+        with q4:
+            with st.container(border=True):
+                st.markdown("**✓ Review Approval Queue**")
+                st.caption("Approve or reject queued markdown exports, checklists, and n8n webhooks.")
+                if st.button("Open Approvals", width="stretch"):
+                    st.session_state.active_page = "Approvals & Checklists"
+                    st.rerun()
+
+    with col_right:
+        st.subheader("Recent Activity")
+        recent_sessions = snapshot["sessions"][:4]
+        if not recent_sessions:
+            st.info("No recent chats yet. Start a conversation from AI Chat.")
+        else:
+            for sess in recent_sessions:
+                with st.container(border=True):
+                    c_info, c_btn = st.columns([4, 1])
+                    with c_info:
+                        st.markdown(f"**{sess.get('title', 'Untitled Chat')[:45]}**")
+                        st.caption(f"Updated: {sess.get('updated_at', '')[:19].replace('T', ' ')} UTC")
+                    with c_btn:
+                        if st.button("Open", key=f"dash_open_{sess['session_id']}", width="stretch"):
+                            load_session_into_chat(sess["session_id"])
+                            st.session_state.active_page = "AI Chat"
+                            st.rerun()
+
+
+# --- Page 2: Advanced AI Chat ---
+
+
+def _execute_chat_prompt(prompt_text: str) -> None:
+    st.session_state.messages.append({"role": "user", "content": prompt_text})
+
+    payload: dict[str, Any] = {
+        "message": prompt_text,
+        "provider": st.session_state.selected_provider,
+        "model_name": st.session_state.selected_model,
+        "auto_route": bool(st.session_state.auto_route),
+    }
+    if st.session_state.active_session_id:
+        payload["session_id"] = st.session_state.active_session_id
+
+    with st.chat_message("user"):
+        st.markdown(prompt_text)
+
+    with st.chat_message("assistant"):
+        with st.status(
+            f"Running {st.session_state.selected_provider} / {st.session_state.selected_model}...",
+            expanded=True,
+        ) as status:
+            st.write("Checking memory, tools, web search & Python sandbox...")
+            data, error = call_backend("POST", "/api/chat", payload=payload)
+            if error:
+                status.update(label="Execution failed", state="error")
+            else:
+                used = f"{data.get('provider_used', '')} · {data.get('model_used', '')}"
+                status.update(label=f"Ready ({used})", state="complete", expanded=False)
+
+        if error:
+            st.error(error)
+            st.session_state.messages.append(
+                {"role": "assistant", "content": f"Error: {error}", "steps": []}
+            )
+        elif data:
+            st.session_state.active_session_id = data.get("session_id")
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": data.get("answer", "No response returned."),
+                    "steps": data.get("steps", []),
+                    "meta": f"{data.get('provider_used', '')} / {data.get('model_used', '')}",
+                }
+            )
+            st.rerun()
 
 
 def render_chat_page() -> None:
-    st.header("AI Chat")
-    if st.session_state.active_session_id:
-        st.caption(f"Active Session: `{st.session_state.active_session_id}` (Saved in SQLite)")
+    active_sid = st.session_state.active_session_id
+    render_hero(
+        "AI Chat Studio",
+        f"Active Session: {active_sid}" if active_sid else "Start a fresh conversation — automatically saved in SQLite.",
+        chips=[
+            f"{st.session_state.selected_provider}: {st.session_state.selected_model}",
+            "Auto-Router ON" if st.session_state.auto_route else "Manual Model",
+            "Python Sandbox",
+            "Web + RAG",
+        ],
+    )
+
+    if st.session_state.messages:
+        col_sp, col_dl = st.columns([5, 1])
+        with col_dl:
+            st.download_button(
+                "⬇ Export Chat (.md)",
+                data=build_chat_transcript_md(st.session_state.messages),
+                file_name=f"solvemate_chat_{(active_sid or 'new')[:8]}.md",
+                mime="text/markdown",
+                width="stretch",
+            )
     else:
-        st.caption("New conversation — saved automatically in SQLite when you send a message.")
+        st.caption("TRY A QUICK PROMPT")
+        starters = [
+            (
+                "🐍 Python Sandbox Stats",
+                "Use Python sandbox to calculate mean, median, and standard deviation of [42, 55, 63, 71, 89, 94].",
+            ),
+            (
+                "🌐 Live Web Research",
+                "Search the web for the latest FastAPI release highlights and share source links.",
+            ),
+            (
+                "📅 Deadline & Pace",
+                "I have 120 pages left before 2027-01-10. How many days are left and how many pages per day should I study?",
+            ),
+        ]
+        cols = st.columns(3)
+        for idx, (card_title, card_prompt) in enumerate(starters):
+            with cols[idx]:
+                with st.container(border=True):
+                    st.markdown(f"**{card_title}**")
+                    st.caption(card_prompt[:88] + ("..." if len(card_prompt) > 88 else ""))
+                    if st.button("Run Prompt", key=f"starter_{idx}", width="stretch"):
+                        st.session_state.queued_prompt = card_prompt
+                        st.rerun()
 
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
             if msg["role"] == "assistant":
+                if msg.get("meta"):
+                    st.caption(f"Engine: `{msg['meta']}`")
                 render_execution_steps(msg.get("steps", []))
 
+    if st.session_state.queued_prompt:
+        queued = st.session_state.queued_prompt
+        st.session_state.queued_prompt = None
+        _execute_chat_prompt(queued)
+
     user_prompt = st.chat_input(
-        "Ask anything (math, deadlines, web search, or uploaded PDFs)...",
+        "Ask anything (math, Python sandbox, web search, deadlines, or uploaded PDFs)...",
         max_chars=2000,
     )
-
     if user_prompt:
-        st.session_state.messages.append({"role": "user", "content": user_prompt})
-        with st.chat_message("user"):
-            st.markdown(user_prompt)
+        _execute_chat_prompt(user_prompt)
 
-        payload: dict[str, Any] = {"message": user_prompt}
-        if st.session_state.active_session_id:
-            payload["session_id"] = st.session_state.active_session_id
 
-        with st.chat_message("assistant"):
-            with st.spinner("SolveMate AI is thinking, checking memory and tools..."):
-                data, error = call_backend("POST", "/api/chat", payload=payload)
-
-            if error:
-                st.error(error)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": f"Error: {error}", "steps": []}
-                )
-            elif data:
-                st.session_state.active_session_id = data.get("session_id")
-                st.session_state.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": data.get("answer", "No response returned."),
-                        "steps": data.get("steps", []),
-                    }
-                )
-                st.rerun()
+# --- Page 3: LangGraph Workflow Studio ---
 
 
 def render_workflow_page() -> None:
-    st.header("AI Workflow (Research -> Plan -> Verify -> Propose)")
-    st.caption("Runs the LangGraph pipeline and queues export/checklist actions for your approval.")
-
-    goal = st.text_area(
-        "Describe your goal or project:",
-        placeholder="Example: Create a 2-week Python and DSA interview preparation plan for a college student.",
-        height=120,
-        max_chars=2000,
+    render_hero(
+        "LangGraph Workflow Studio",
+        "Automated multi-stage pipeline with self-verification and human-in-the-loop approval queue.",
+        chips=["StateGraph", "Auto-Verify & Retry", "Markdown Export"],
     )
-    use_web = st.checkbox("Include free Web Search during research", value=False)
 
-    if st.button("Run Multi-Step Workflow", type="primary", width="stretch"):
+    wf = st.session_state.last_workflow
+    render_pipeline_stepper(
+        completed=wf is not None,
+        verified=bool(wf.get("verification_passed")) if wf else False,
+        attempts=int(wf.get("attempts", 0)) if wf else 0,
+        queued_count=len(wf.get("queued_tasks", [])) if wf else 0,
+    )
+
+    with st.container(border=True):
+        goal = st.text_area(
+            "Define your goal or complex problem",
+            placeholder="Example: Create a 2-week Python and DSA interview preparation plan for a college student.",
+            height=115,
+            max_chars=2000,
+        )
+        c_opt, c_btn = st.columns([3, 2])
+        with c_opt:
+            use_web = st.toggle("Enable live Web Search during Stage 01 (Research)", value=False)
+        with c_btn:
+            run_clicked = st.button("⚡ Execute Multi-Step Workflow", type="primary", width="stretch")
+
+    if run_clicked:
         cleaned = goal.strip()
         if not cleaned:
             st.warning("Please enter a goal first.")
-            return
+        else:
+            with st.status("Executing LangGraph Workflow...", expanded=True) as status:
+                st.write("Stage 01: Gathering local RAG documents & optional web context...")
+                st.write("Stage 02-03: Drafting structured plan & running programmatic quality gate...")
+                data, err = call_backend(
+                    "POST",
+                    "/api/workflow/run",
+                    payload={"goal": cleaned, "use_web_search": use_web},
+                    timeout=180,
+                )
+                if err:
+                    status.update(label="Workflow failed", state="error")
+                else:
+                    status.update(label="Workflow completed & actions queued!", state="complete", expanded=False)
 
-        with st.spinner("Running Research -> Plan -> Verify -> Queue Actions..."):
-            data, err = call_backend(
-                "POST",
-                "/api/workflow/run",
-                payload={"goal": cleaned, "use_web_search": use_web},
-                timeout=180,
-            )
+            if err:
+                st.error(err)
+            elif data:
+                st.session_state.last_workflow = data
+                st.rerun()
 
-        if err:
-            st.error(err)
-        elif data:
-            st.session_state.last_workflow = data
-
-    wf = st.session_state.last_workflow
     if wf:
         st.divider()
-        st.subheader(wf.get("report_title", "Workflow Result"))
+        top_l, top_r = st.columns([4, 1])
+        with top_l:
+            st.subheader(wf.get("report_title", "Workflow Output"))
+        with top_r:
+            full_md = f"# {wf.get('report_title', 'Report')}\n\n{wf.get('report_markdown', '')}\n"
+            st.download_button(
+                "⬇ Download .md",
+                data=full_md,
+                file_name="solvemate_workflow_report.md",
+                mime="text/markdown",
+                width="stretch",
+            )
 
         if wf.get("verification_passed"):
-            st.success(f"Verification Passed (Attempts: {wf.get('attempts', 1)})")
+            st.success(f"Verification Gate Passed · Attempts: {wf.get('attempts', 1)}")
         else:
             issues = wf.get("verification_issues", [])
             st.warning(
-                f"Verification completed with warnings (Attempts: {wf.get('attempts', 1)}):\n"
+                f"Verification warnings (Attempts: {wf.get('attempts', 1)}):\n"
                 + "\n".join(f"- {i}" for i in issues)
             )
 
-        st.markdown(f"**Summary:** {wf.get('summary', '')}")
-
-        st.subheader("Action Steps")
-        for idx, step in enumerate(wf.get("action_steps", []), start=1):
-            st.markdown(f"{idx}. {step}")
-
-        with st.expander("Full Markdown Report", expanded=True):
+        tab_ov, tab_md = st.tabs(["Executive Summary & Steps", "Full Markdown Report"])
+        with tab_ov:
+            st.markdown(f"**Summary:** {wf.get('summary', '')}")
+            st.markdown("**Action Steps:**")
+            for idx, step in enumerate(wf.get("action_steps", []), start=1):
+                st.markdown(f"{idx}. {step}")
+        with tab_md:
             st.markdown(wf.get("report_markdown", ""))
 
         queued = wf.get("queued_tasks", [])
         if queued:
-            st.info(
-                f"Queued {len(queued)} action(s) for human approval. "
-                "Open 'Approvals & Checklists' from the sidebar to approve or reject them."
-            )
+            c_msg, c_go = st.columns([4, 1])
+            with c_msg:
+                st.info(f"{len(queued)} action(s) queued for your approval.")
+            with c_go:
+                if st.button("Review Queue ->", type="primary", width="stretch"):
+                    st.session_state.active_page = "Approvals & Checklists"
+                    st.rerun()
+
+
+# --- Page 4: Python Sandbox Playground (NEW Level 4) ---
+
+
+def render_sandbox_page() -> None:
+    render_hero(
+        "Python Code & Data Sandbox",
+        "AST-validated isolated subprocess runner (5s timeout, strict import allowlist, zero filesystem access).",
+        chips=["AST Guard", "5s Timeout", "Agent Tool Enabled"],
+    )
+
+    templates = {
+        "Statistics": (
+            "import statistics\n"
+            "data = [78, 84, 91, 88, 95, 82]\n"
+            "print('Mean   :', round(statistics.mean(data), 2))\n"
+            "print('Median :', statistics.median(data))\n"
+            "print('StdDev :', round(statistics.stdev(data), 2))\n"
+        ),
+        "Prime Sieve": (
+            "def primes_up_to(n):\n"
+            "    return [x for x in range(2, n + 1) if all(x % d != 0 for d in range(2, int(x**0.5) + 1))]\n"
+            "p = primes_up_to(100)\n"
+            "print(f'Found {len(p)} primes:', p)\n"
+        ),
+        "JSON Summary": (
+            "import json\n"
+            "raw = '[{\"task\": \"DSA\", \"hrs\": 2.5}, {\"task\": \"Python\", \"hrs\": 1.5}, {\"task\": \"ML\", \"hrs\": 3.0}]'\n"
+            "items = json.loads(raw)\n"
+            "print('Total Hours:', sum(i['hrs'] for i in items))\n"
+            "for i in items:\n"
+            "    print(f\"- {i['task']}: {i['hrs']}h\")\n"
+        ),
+        "Security Block Test": (
+            "import os\n"
+            "print(os.listdir('.'))\n"
+        ),
+    }
+
+    st.caption("QUICK TEMPLATES")
+    t_cols = st.columns(len(templates))
+    for idx, (label, snippet) in enumerate(templates.items()):
+        with t_cols[idx]:
+            if st.button(label, key=f"tpl_{idx}", width="stretch"):
+                st.session_state.sandbox_code = snippet
+                st.rerun()
+
+    with st.container(border=True):
+        code_input = st.text_area(
+            "Python Script",
+            value=st.session_state.sandbox_code,
+            height=220,
+            max_chars=4000,
+        )
+        st.session_state.sandbox_code = code_input
+
+        if st.button("▶ Run Code in Safe Sandbox", type="primary", width="stretch"):
+            if not code_input.strip():
+                st.warning("Enter Python code first.")
+            else:
+                with st.spinner("Validating AST & running in isolated subprocess..."):
+                    res, err = call_backend("POST", "/api/sandbox/run", payload={"code": code_input}, timeout=15)
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.sandbox_result = res
+
+    res = st.session_state.sandbox_result
+    if res:
+        with st.container(border=True):
+            if res.get("success"):
+                st.success("Execution Succeeded")
+                st.code(res.get("stdout") or "(No printed output)", language="text")
+            else:
+                st.error(res.get("error") or "Blocked / Failed")
+                if res.get("stderr"):
+                    st.code(res["stderr"], language="text")
+
+
+# --- Page 5: Approvals & Checklists ---
 
 
 def render_approvals_page() -> None:
-    st.header("Approvals & Checklists")
+    render_hero(
+        "Approvals & Execution Hub",
+        "Human-in-the-loop safety gate: inspect payloads before writing files, checklists, or firing webhooks.",
+        chips=["Zero Auto-Execute", "Checklist Tracker", "n8n Ready"],
+    )
+
     tab_tasks, tab_checklists, tab_webhook = st.tabs(
         ["Approval Queue", "Active Checklists", "Queue Webhook (n8n)"]
     )
 
     with tab_tasks:
+        filter_status = st.segmented_control(
+            "Filter by status",
+            options=["All", "pending_approval", "executed", "rejected"],
+            default="All",
+            label_visibility="collapsed",
+        )
         tasks, err = call_backend("GET", "/api/tasks", timeout=15)
         if err:
             st.error(err)
-        elif not tasks:
-            st.info("No automation tasks queued yet. Run an AI Workflow to propose actions.")
         else:
-            for task in tasks:
-                tid = task["id"]
-                status = task["status"]
-                with st.container(border=True):
-                    st.markdown(
-                        f"**#{tid} — {task['title']}** &nbsp;·&nbsp; `{task['action_type']}` &nbsp;·&nbsp; Status: **{status}**"
-                    )
-                    if task.get("result_text"):
-                        st.caption(task["result_text"])
+            filtered = tasks or []
+            if filter_status and filter_status != "All":
+                filtered = [t for t in filtered if t.get("status") == filter_status]
 
-                    with st.expander("Inspect Payload", expanded=False):
-                        st.json(task.get("payload", {}))
+            if not filtered:
+                st.info("No tasks matching this filter.")
+            else:
+                for task in filtered:
+                    tid = task["id"]
+                    status = task["status"]
+                    with st.container(border=True):
+                        st.markdown(
+                            f"**#{tid} · {task['title']}** &nbsp; `{task['action_type']}` &nbsp; "
+                            + status_badge_html(status),
+                            unsafe_allow_html=True,
+                        )
+                        if task.get("result_text"):
+                            st.caption(task["result_text"])
 
-                    if status == "pending_approval":
-                        c1, c2, c3 = st.columns([2, 2, 1])
-                        with c1:
-                            if st.button("Approve & Execute", key=f"app_{tid}", type="primary", width="stretch"):
-                                _, a_err = call_backend("POST", f"/api/tasks/{tid}/approve", timeout=30)
-                                if a_err:
-                                    st.error(a_err)
-                                else:
+                        with st.expander("Inspect Action Payload", expanded=False):
+                            st.json(task.get("payload", {}))
+
+                        if status == "pending_approval":
+                            c1, c2, c3 = st.columns([2, 2, 1])
+                            with c1:
+                                if st.button("✓ Approve & Execute", key=f"app_{tid}", type="primary", width="stretch"):
+                                    _, a_err = call_backend("POST", f"/api/tasks/{tid}/approve", timeout=30)
+                                    if a_err:
+                                        st.error(a_err)
+                                    else:
+                                        st.rerun()
+                            with c2:
+                                if st.button("✕ Reject", key=f"rej_{tid}", width="stretch"):
+                                    _, r_err = call_backend("POST", f"/api/tasks/{tid}/reject", timeout=15)
+                                    if r_err:
+                                        st.error(r_err)
+                                    else:
+                                        st.rerun()
+                            with c3:
+                                if st.button("🗑", key=f"del_t_{tid}", width="stretch"):
+                                    call_backend("DELETE", f"/api/tasks/{tid}", timeout=15)
                                     st.rerun()
-                        with c2:
-                            if st.button("Reject", key=f"rej_{tid}", width="stretch"):
-                                _, r_err = call_backend("POST", f"/api/tasks/{tid}/reject", timeout=15)
-                                if r_err:
-                                    st.error(r_err)
-                                else:
-                                    st.rerun()
-                        with c3:
-                            if st.button("Delete", key=f"del_t_{tid}", width="stretch"):
+                        else:
+                            if st.button("Delete Record", key=f"del_t_{tid}"):
                                 call_backend("DELETE", f"/api/tasks/{tid}", timeout=15)
                                 st.rerun()
-                    else:
-                        if st.button("Delete", key=f"del_t_{tid}"):
-                            call_backend("DELETE", f"/api/tasks/{tid}", timeout=15)
-                            st.rerun()
 
     with tab_checklists:
         items, c_err = call_backend("GET", "/api/checklists", timeout=15)
@@ -357,30 +796,44 @@ def render_approvals_page() -> None:
         elif not items:
             st.info("No checklist items yet. Approve a 'save_checklist' task from the Approval Queue.")
         else:
+            done_cnt = sum(1 for i in items if i["is_done"])
+            progress = done_cnt / len(items)
+            st.progress(progress, text=f"Completion: {done_cnt}/{len(items)} ({int(progress * 100)}%)")
+
             for item in items:
                 cid = item["id"]
-                col_chk, col_del = st.columns([6, 1])
-                with col_chk:
-                    checked = st.checkbox(
-                        f"[{item['project_name']}] {item['item_text']}",
-                        value=bool(item["is_done"]),
-                        key=f"chk_{cid}",
-                    )
-                    if checked != bool(item["is_done"]):
-                        call_backend("PATCH", f"/api/checklists/{cid}", payload={"is_done": checked}, timeout=10)
-                        st.rerun()
-                with col_del:
-                    if st.button("Delete", key=f"del_c_{cid}", width="stretch"):
-                        call_backend("DELETE", f"/api/checklists/{cid}", timeout=10)
-                        st.rerun()
+                with st.container(border=True):
+                    col_chk, col_del = st.columns([6, 1])
+                    with col_chk:
+                        checked = st.checkbox(
+                            f"**[{item['project_name']}]** {item['item_text']}",
+                            value=bool(item["is_done"]),
+                            key=f"chk_{cid}",
+                        )
+                        if checked != bool(item["is_done"]):
+                            call_backend(
+                                "PATCH",
+                                f"/api/checklists/{cid}",
+                                payload={"is_done": checked},
+                                timeout=10,
+                            )
+                            st.rerun()
+                    with col_del:
+                        if st.button("🗑", key=f"del_c_{cid}", width="stretch"):
+                            call_backend("DELETE", f"/api/checklists/{cid}", timeout=10)
+                            st.rerun()
 
     with tab_webhook:
-        st.caption("Queue an external n8n or webhook POST action (requires approval before sending).")
+        st.caption("Queue an external n8n or webhook POST request (requires approval before firing).")
         with st.form("webhook_form", clear_on_submit=True):
             wh_title = st.text_input("Task Title", placeholder="Send summary to n8n webhook")
             wh_url = st.text_input("Webhook URL", placeholder="http://localhost:5678/webhook/solvemate")
-            wh_json = st.text_area("JSON Payload", value='{"source": "SolveMate AI", "message": "Hello"}', height=100)
-            if st.form_submit_button("Queue for Approval", type="primary"):
+            wh_json = st.text_area(
+                "JSON Payload",
+                value='{"source": "SolveMate AI", "message": "Hello from Command Center"}',
+                height=110,
+            )
+            if st.form_submit_button("Queue Webhook for Approval", type="primary"):
                 try:
                     parsed_data = json.loads(wh_json)
                 except json.JSONDecodeError as exc:
@@ -402,25 +855,35 @@ def render_approvals_page() -> None:
                         if q_err:
                             st.error(q_err)
                         else:
-                            st.success("Queued! Go to Approval Queue tab to approve and execute.")
+                            st.success("Queued! Open the Approval Queue tab to approve and execute.")
+
+
+# --- Page 6: Quick Task Planner ---
 
 
 def render_planner_page() -> None:
-    st.header("Task Planner")
-    problem_text = st.text_area(
-        "Describe your problem in detail:",
-        placeholder="Example: I have exams in 3 weeks with 4 tough subjects...",
-        height=140,
-        max_chars=2000,
+    render_hero(
+        "Quick Structured Planner",
+        "Fast single-pass problem analyzer with category tagging, action steps, and clarification detector.",
+        chips=["Pydantic Schema", "Quality Gate"],
     )
 
-    if st.button("Generate Action Plan", type="primary", width="stretch"):
+    with st.container(border=True):
+        problem_text = st.text_area(
+            "Describe your problem",
+            placeholder="Example: I have exams in 3 weeks with 4 tough subjects and keep getting distracted...",
+            height=130,
+            max_chars=2000,
+        )
+        run_plan = st.button("Generate Structured Plan", type="primary", width="stretch")
+
+    if run_plan:
         cleaned = problem_text.strip()
         if not cleaned:
             st.warning("Please describe your problem first.")
             return
 
-        with st.spinner("Analyzing problem and creating a structured plan..."):
+        with st.spinner("Analyzing problem..."):
             data, error = call_backend("POST", "/api/plan", payload={"message": cleaned})
 
         if error or not data:
@@ -430,62 +893,68 @@ def render_planner_page() -> None:
         plan = data.get("plan", {})
         quality_issues = data.get("quality_issues", [])
 
-        st.subheader("Problem Analysis")
-        st.markdown(f"**Category:** `{plan.get('category', 'general')}`")
-        st.markdown(f"**Summary:** {plan.get('problem_summary', '')}")
+        with st.container(border=True):
+            st.markdown(f"### Analysis · `{plan.get('category', 'general').upper()}`")
+            st.write(plan.get("problem_summary", ""))
 
-        st.subheader("Proposed Action Steps")
-        for idx, step in enumerate(plan.get("action_steps", []), start=1):
-            st.markdown(f"{idx}. {step}")
+            st.markdown("#### Proposed Action Steps")
+            for idx, step in enumerate(plan.get("action_steps", []), start=1):
+                st.markdown(f"{idx}. {step}")
 
-        questions = plan.get("clarification_questions", [])
-        if plan.get("needs_clarification") and questions:
-            st.subheader("Clarification Questions")
-            for idx, question in enumerate(questions, start=1):
-                st.markdown(f"{idx}. {question}")
+            questions = plan.get("clarification_questions", [])
+            if plan.get("needs_clarification") and questions:
+                st.markdown("#### Clarification Questions")
+                for idx, question in enumerate(questions, start=1):
+                    st.markdown(f"{idx}. {question}")
 
-        if quality_issues:
-            st.warning("Quality Check Warnings:\n" + "\n".join(f"- {item}" for item in quality_issues))
-        else:
-            st.success("Quality Check Passed: action steps and questions are properly separated.")
+            if quality_issues:
+                st.warning("Quality Check Warnings:\n" + "\n".join(f"- {i}" for i in quality_issues))
+            else:
+                st.success("Quality Check Passed: action steps and questions are properly separated.")
+
+
+# --- Page 7: Knowledge Vault (RAG) ---
 
 
 def render_documents_page() -> None:
-    st.header("Documents (RAG)")
-    st.caption("Upload PDF, TXT, or Markdown files. Ask questions about them in AI Chat or AI Workflow.")
+    render_hero(
+        "Knowledge Vault (Hybrid RAG)",
+        "Upload PDF, TXT, or Markdown files — indexed locally using Ollama embeddings + keyword scoring.",
+        chips=["nomic-embed-text", "SQLite Vector Store", "100% Private"],
+    )
 
-    uploaded_file = st.file_uploader("Choose a document (max 10 MB)", type=["pdf", "txt", "md"])
-
-    if uploaded_file is not None:
-        if st.button("Upload & Index Document", type="primary"):
-            with st.spinner(f"Indexing {uploaded_file.name}..."):
-                files_payload = {
-                    "file": (
-                        uploaded_file.name,
-                        uploaded_file.getvalue(),
-                        uploaded_file.type or "application/octet-stream",
+    with st.container(border=True):
+        uploaded_file = st.file_uploader("Upload a document (max 10 MB)", type=["pdf", "txt", "md"])
+        if uploaded_file is not None:
+            if st.button("⚡ Upload & Index Document", type="primary"):
+                with st.spinner(f"Chunking & embedding {uploaded_file.name}..."):
+                    files_payload = {
+                        "file": (
+                            uploaded_file.name,
+                            uploaded_file.getvalue(),
+                            uploaded_file.type or "application/octet-stream",
+                        )
+                    }
+                    data, err = call_backend(
+                        "POST", "/api/documents/upload", files=files_payload, timeout=180
                     )
-                }
-                data, err = call_backend("POST", "/api/documents/upload", files=files_payload, timeout=180)
-            if err:
-                st.error(err)
-            elif data:
-                st.success(
-                    f"Indexed `{data.get('filename')}` "
-                    f"({data.get('page_count')} page(s), {data.get('chunk_count')} chunk(s))."
-                )
-                st.rerun()
+                if err:
+                    st.error(err)
+                elif data:
+                    st.success(
+                        f"Indexed `{data.get('filename')}` "
+                        f"({data.get('page_count')} page(s), {data.get('chunk_count')} chunk(s))."
+                    )
+                    st.rerun()
 
-    st.divider()
-    st.subheader("Indexed Documents")
-
+    st.subheader("Indexed Files")
     docs, docs_err = call_backend("GET", "/api/documents", timeout=15)
     if docs_err:
         st.error(docs_err)
         return
 
     if not docs:
-        st.info("No documents uploaded yet.")
+        st.info("Your Knowledge Vault is empty. Upload a PDF or notes file above.")
         return
 
     for doc in docs:
@@ -493,9 +962,11 @@ def render_documents_page() -> None:
         with st.container(border=True):
             info_col, btn_col = st.columns([5, 1])
             with info_col:
-                st.markdown(f"**`{doc.get('filename', '')}`**")
+                st.markdown(f"**📄 `{doc.get('filename', '')}`**")
                 st.caption(
-                    f"Pages: {doc.get('page_count', 0)} | Chunks: {doc.get('chunk_count', 0)} | Added: {doc.get('created_at', '')}"
+                    f"Pages: {doc.get('page_count', 0)} · "
+                    f"Chunks: {doc.get('chunk_count', 0)} · "
+                    f"Added: {doc.get('created_at', '')[:19].replace('T', ' ')} UTC"
                 )
             with btn_col:
                 if st.button("Delete", key=f"del_doc_{doc_id}", width="stretch"):
@@ -506,55 +977,64 @@ def render_documents_page() -> None:
                         st.rerun()
 
 
+# --- Page 8: Consent-Based Memory ---
+
+
 def render_memory_page() -> None:
-    st.header("Memory Management")
-    st.caption("Stored locally in SQLite only with your explicit consent.")
+    render_hero(
+        "Consent-Based Memory Manager",
+        "Explicitly approve what SolveMate AI remembers across sessions. Stored strictly locally in SQLite.",
+        chips=["Consent Guarded", "Local SQLite", "Full Control"],
+    )
 
-    st.subheader("Add or Update a Preference")
-    with st.form("add_memory_form", clear_on_submit=True):
-        col1, col2 = st.columns([2, 1])
-        with col1:
-            memory_key = st.text_input("Preference Key", placeholder="e.g., preferred_style", max_chars=100)
-        with col2:
-            category = st.selectbox("Category", options=["preference", "goal", "workflow", "general"])
-
-        memory_value = st.text_area(
-            "What should SolveMate AI remember?",
-            placeholder="e.g., Keep answers concise with numbered steps.",
-            height=90,
-            max_chars=500,
-        )
-        consent_given = st.checkbox(
-            "I explicitly give consent to store this preference locally in SQLite.",
-            value=False,
-        )
-
-        if st.form_submit_button("Save Preference", type="primary"):
-            if not memory_key.strip() or not memory_value.strip():
-                st.warning("Both Preference Key and Value are required.")
-            elif not consent_given:
-                st.error("Consent is required before saving any user memory.")
-            else:
-                _, save_err = call_backend(
-                    "POST",
-                    "/api/memories",
-                    payload={
-                        "memory_key": memory_key.strip(),
-                        "memory_value": memory_value.strip(),
-                        "category": category,
-                        "consent_given": True,
-                    },
-                    timeout=15,
+    with st.container(border=True):
+        st.subheader("Add or Update Preference")
+        with st.form("add_memory_form", clear_on_submit=True):
+            col1, col2 = st.columns([2, 1])
+            with col1:
+                memory_key = st.text_input(
+                    "Preference Key",
+                    placeholder="e.g., preferred_style, career_goal",
+                    max_chars=100,
                 )
-                if save_err:
-                    st.error(save_err)
+            with col2:
+                category = st.selectbox("Category", options=["preference", "goal", "workflow", "general"])
+
+            memory_value = st.text_area(
+                "Preference Details",
+                placeholder="e.g., Keep explanations concise with numbered steps.",
+                height=90,
+                max_chars=500,
+            )
+            consent_given = st.checkbox(
+                "I explicitly give consent to store this preference locally in SQLite.",
+                value=False,
+            )
+
+            if st.form_submit_button("Save Preference", type="primary"):
+                if not memory_key.strip() or not memory_value.strip():
+                    st.warning("Both Preference Key and Details are required.")
+                elif not consent_given:
+                    st.error("Explicit consent is required before saving any memory.")
                 else:
-                    st.success(f"Saved preference `{memory_key.strip().lower()}`.")
-                    st.rerun()
+                    _, save_err = call_backend(
+                        "POST",
+                        "/api/memories",
+                        payload={
+                            "memory_key": memory_key.strip(),
+                            "memory_value": memory_value.strip(),
+                            "category": category,
+                            "consent_given": True,
+                        },
+                        timeout=15,
+                    )
+                    if save_err:
+                        st.error(save_err)
+                    else:
+                        st.success(f"Saved preference `{memory_key.strip().lower()}`.")
+                        st.rerun()
 
-    st.divider()
-    st.subheader("Saved Preferences")
-
+    st.subheader("Active Preferences")
     memories, mem_err = call_backend("GET", "/api/memories", timeout=15)
     if mem_err:
         st.error(mem_err)
@@ -569,9 +1049,11 @@ def render_memory_page() -> None:
         with st.container(border=True):
             info_col, btn_col = st.columns([5, 1])
             with info_col:
-                st.markdown(f"**`{item.get('memory_key', '')}`** &nbsp;·&nbsp; *{item.get('category', 'preference')}*")
+                st.markdown(
+                    f"**`{item.get('memory_key', '')}`** &nbsp;·&nbsp; *{item.get('category', 'preference')}*"
+                )
                 st.write(item.get("memory_value", ""))
-                st.caption(f"Updated: {item.get('updated_at', '')}")
+                st.caption(f"Updated: {item.get('updated_at', '')[:19].replace('T', ' ')} UTC")
             with btn_col:
                 if st.button("Delete", key=f"del_mem_{mem_id}", width="stretch"):
                     _, del_err = call_backend("DELETE", f"/api/memories/{mem_id}", timeout=15)
@@ -581,14 +1063,23 @@ def render_memory_page() -> None:
                         st.rerun()
 
 
+# --- Main Entrypoint ---
+
+
 def main() -> None:
     init_session_state()
-    active_page = render_sidebar()
+    inject_custom_css(st.session_state.ui_theme)
+    snapshot = fetch_workspace_snapshot()
+    active_page = render_sidebar(snapshot)
 
-    if active_page == "AI Chat":
+    if active_page == "Command Center":
+        render_dashboard_page(snapshot)
+    elif active_page == "AI Chat":
         render_chat_page()
     elif active_page == "AI Workflow":
         render_workflow_page()
+    elif active_page == "Python Sandbox":
+        render_sandbox_page()
     elif active_page == "Approvals & Checklists":
         render_approvals_page()
     elif active_page == "Task Planner":
