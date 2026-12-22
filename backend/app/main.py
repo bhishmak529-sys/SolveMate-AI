@@ -1,16 +1,18 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 4 — Multi-Model, Python Sandbox & Fast Snapshot).
+FastAPI Backend Entry Point for SolveMate AI (Level 5 — Live SSE Streaming + Fast Snapshot).
 """
 
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from backend.app.agents.main_agent import run_agent_query
+from backend.app.agents.main_agent import run_agent_query, stream_agent_query
 from backend.app.agents.planner import ProblemPlan, analyze_problem, check_plan_quality
 from backend.app.agents.workflow import run_workflow
 from backend.app.automation.task_executor import (
@@ -53,6 +55,11 @@ logging.basicConfig(
 logger = logging.getLogger("solvemate.api")
 
 
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    """Format one Server-Sent Event frame with mandatory trailing blank line."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -65,7 +72,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.6.1",
+    version="0.7.0",
     lifespan=lifespan,
 )
 
@@ -329,6 +336,61 @@ def chat_with_agent(request: ChatRequest) -> ChatResponse:
             status_code=500,
             detail="Agent execution failed. Check that your selected provider/Ollama is running.",
         ) from None
+
+
+@app.post("/api/chat/stream", tags=["Agent"])
+def chat_with_agent_stream(request: ChatRequest) -> StreamingResponse:
+    cleaned_message = request.message.strip()
+    if not cleaned_message:
+        raise HTTPException(status_code=400, detail="Message cannot be blank or whitespace only.")
+
+    active_session_id = (
+        request.session_id.strip()
+        if request.session_id and request.session_id.strip()
+        else str(uuid4())
+    )
+
+    def event_generator():
+        yield _format_sse(
+            "status",
+            {
+                "message": "Checking memory, tools, and routing model...",
+                "session_id": active_session_id,
+            },
+        )
+        try:
+            for event in stream_agent_query(
+                cleaned_message,
+                session_id=active_session_id,
+                provider=request.provider,
+                model_name=request.model_name,
+                auto_route=request.auto_route,
+            ):
+                event_type = str(event.get("type", "status"))
+                yield _format_sse(event_type, event)
+        except ValueError as exc:
+            yield _format_sse("error", {"detail": str(exc)})
+        except Exception as exc:
+            logger.exception("Error while running /api/chat/stream")
+            yield _format_sse(
+                "error",
+                {
+                    "detail": (
+                        f"Agent stream failed ({type(exc).__name__}). "
+                        "Check that your selected provider/Ollama is running and inspect uvicorn logs."
+                    )
+                },
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/workflow/run", response_model=WorkflowResponse, tags=["Workflow"])
