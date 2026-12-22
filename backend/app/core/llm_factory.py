@@ -7,6 +7,7 @@ import logging
 import os
 import time
 from typing import Any
+from urllib.parse import urlparse, urlunparse
 
 import requests
 from langchain_ollama import ChatOllama
@@ -16,7 +17,8 @@ from backend.app.core.config import get_settings
 logger = logging.getLogger("solvemate.llm_factory")
 
 _OLLAMA_CACHE_TTL_SECONDS = 30.0
-_ollama_models_cache: dict[str, Any] = {"ts": 0.0, "models": None}
+_OLLAMA_FALLBACK_TTL_SECONDS = 2.0
+_ollama_models_cache: dict[str, Any] = {"ts": 0.0, "models": None, "ok": False}
 
 CODE_KEYWORDS = (
     "code",
@@ -50,21 +52,34 @@ DEFAULT_GEMINI_MODELS = [
 ]
 
 
+def normalize_ollama_url(base_url: str) -> str:
+    """Use 127.0.0.1 instead of localhost to avoid IPv6 ::1 fallback delays on Windows."""
+    cleaned = base_url.rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.hostname == "localhost":
+        netloc = f"127.0.0.1:{parsed.port}" if parsed.port else "127.0.0.1"
+        return urlunparse(parsed._replace(netloc=netloc))
+    return cleaned
+
+
 def list_ollama_models(force_refresh: bool = False) -> list[str]:
-    """Fetch locally installed Ollama models with a 30s in-memory cache."""
+    """Fetch locally installed Ollama models with TTL cache (short TTL on failure)."""
     now = time.monotonic()
     cached = _ollama_models_cache.get("models")
+    ttl = _OLLAMA_CACHE_TTL_SECONDS if _ollama_models_cache.get("ok") else _OLLAMA_FALLBACK_TTL_SECONDS
     if (
         not force_refresh
         and cached is not None
-        and (now - float(_ollama_models_cache.get("ts", 0.0))) < _OLLAMA_CACHE_TTL_SECONDS
+        and (now - float(_ollama_models_cache.get("ts", 0.0))) < ttl
     ):
         return list(cached)
 
     settings = get_settings()
-    url = f"{settings.ollama_base_url.rstrip('/')}/api/tags"
+    base_url = normalize_ollama_url(settings.ollama_base_url)
+    url = f"{base_url}/api/tags"
+    ok = False
     try:
-        resp = requests.get(url, timeout=1.2)
+        resp = requests.get(url, timeout=4.0)
         resp.raise_for_status()
         models = [
             str(item.get("name", "")).strip()
@@ -73,12 +88,14 @@ def list_ollama_models(force_refresh: bool = False) -> list[str]:
         ]
         chat_models = [m for m in models if "embed" not in m.lower()]
         resolved = chat_models or [settings.ollama_model]
+        ok = bool(chat_models)
     except Exception as exc:
-        logger.warning("Could not query Ollama /api/tags (%s); using default model.", exc)
+        logger.warning("Could not query Ollama %s (%s); using default model.", url, exc)
         resolved = [settings.ollama_model]
 
     _ollama_models_cache["ts"] = now
     _ollama_models_cache["models"] = resolved
+    _ollama_models_cache["ok"] = ok
     return list(resolved)
 
 
@@ -128,7 +145,7 @@ def get_chat_model(
         resolved_model = (model_name or settings.ollama_model).strip()
         llm = ChatOllama(
             model=resolved_model,
-            base_url=settings.ollama_base_url,
+            base_url=normalize_ollama_url(settings.ollama_base_url),
             temperature=temperature,
             num_ctx=settings.ollama_num_ctx,
             keep_alive="15m",
