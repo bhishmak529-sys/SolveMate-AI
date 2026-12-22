@@ -1,19 +1,20 @@
 """
 Vision & Image Reader Module for SolveMate AI (Level 5 — Step 29).
-Supports local Ollama vision models (auto-detected via /api/show capabilities)
+Supports local Ollama vision models (handles thinking variants + instruct models)
 and optional Gemini Vision via langchain-google-genai.
 """
 
 import base64
 import logging
 import os
+import re
 import time
 from typing import Any
 
 import requests
 
 from backend.app.core.config import get_settings
-from backend.app.core.llm_factory import DEFAULT_GEMINI_MODELS, list_ollama_models
+from backend.app.core.llm_factory import DEFAULT_GEMINI_MODELS, normalize_ollama_url
 
 logger = logging.getLogger("solvemate.vision")
 
@@ -34,7 +35,9 @@ VISION_NAME_HINTS = (
     "ocr",
 )
 
+_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _VISION_CACHE_TTL_SECONDS = 30.0
+_VISION_EMPTY_TTL_SECONDS = 2.0
 _vision_models_cache: dict[str, Any] = {"ts": 0.0, "models": None}
 
 
@@ -49,43 +52,109 @@ def detect_image_mime(image_bytes: bytes) -> str:
     raise ValueError("Unsupported or corrupted image file. Upload a valid PNG, JPEG, or WebP image.")
 
 
-def _ollama_model_has_vision(model_name: str, base_url: str) -> bool | None:
-    """Query Ollama /api/show to check whether 'vision' appears in capabilities."""
-    url = f"{base_url.rstrip('/')}/api/show"
+def _fetch_ollama_model_info(model_name: str, base_url: str) -> dict[str, Any] | None:
+    """Fetch /api/show metadata for an installed Ollama model."""
+    url = f"{base_url}/api/show"
     try:
-        resp = requests.post(url, json={"model": model_name}, timeout=1.5)
+        resp = requests.post(url, json={"model": model_name}, timeout=4.0)
         resp.raise_for_status()
-        caps = resp.json().get("capabilities")
-        if isinstance(caps, list):
-            return "vision" in [str(c).strip().lower() for c in caps]
-        return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
     except Exception as exc:
-        logger.debug("Could not inspect /api/show for '%s': %s", model_name, exc)
+        logger.warning("Could not inspect /api/show for '%s': %s", model_name, exc)
         return None
+
+
+def _get_think_override(model_info: dict[str, Any] | None) -> bool | str | None:
+    """Pick the lightest supported 'think' setting from /api/show metadata."""
+    if not model_info:
+        return None
+
+    thinking_meta = model_info.get("thinking")
+    if isinstance(thinking_meta, dict):
+        values = thinking_meta.get("values")
+        if isinstance(values, list):
+            if False in values:
+                return False
+            for level in ("none", "minimal", "low"):
+                if level in values:
+                    return level
+            return None
+
+    caps = model_info.get("capabilities")
+    if isinstance(caps, list) and "thinking" in [str(c).strip().lower() for c in caps]:
+        return False
+
+    return None
+
+
+def _extract_content_and_thinking(message: dict[str, Any]) -> tuple[str, str]:
+    """Separate visible answer content and reasoning trace (including inline <think> tags)."""
+    content = str(message.get("content") or "").strip()
+    thinking = str(message.get("thinking") or "").strip()
+
+    if content:
+        matches = _THINK_TAG_RE.findall(content)
+        if matches:
+            inline_thinking = "\n\n".join(m.strip() for m in matches if m.strip())
+            cleaned = _THINK_TAG_RE.sub("", content).strip()
+            if inline_thinking:
+                thinking = f"{thinking}\n\n{inline_thinking}".strip() if thinking else inline_thinking
+            content = cleaned
+
+    return content, thinking
 
 
 def list_ollama_vision_models(force_refresh: bool = False) -> list[str]:
-    """Return locally installed Ollama models that support vision (cached for 30s)."""
+    """Return locally installed Ollama models that support vision (short TTL if empty)."""
     now = time.monotonic()
     cached = _vision_models_cache.get("models")
+    ttl = _VISION_CACHE_TTL_SECONDS if cached else _VISION_EMPTY_TTL_SECONDS
     if (
         not force_refresh
         and cached is not None
-        and (now - float(_vision_models_cache.get("ts", 0.0))) < _VISION_CACHE_TTL_SECONDS
+        and (now - float(_vision_models_cache.get("ts", 0.0))) < ttl
     ):
         return list(cached)
 
     settings = get_settings()
-    installed = list_ollama_models(force_refresh=force_refresh)
+    base_url = normalize_ollama_url(settings.ollama_base_url)
+    tags_url = f"{base_url}/api/tags"
     vision_models: list[str] = []
 
-    for model_name in installed:
-        has_vision = _ollama_model_has_vision(model_name, settings.ollama_base_url)
-        if has_vision is True:
-            vision_models.append(model_name)
-        elif has_vision is None and any(hint in model_name.lower() for hint in VISION_NAME_HINTS):
+    try:
+        resp = requests.get(tags_url, timeout=5.0)
+        resp.raise_for_status()
+        entries = resp.json().get("models", [])
+    except Exception as exc:
+        logger.warning("Could not query Ollama %s for vision models: %s", tags_url, exc)
+        _vision_models_cache["ts"] = now
+        _vision_models_cache["models"] = []
+        return []
+
+    for item in entries:
+        model_name = str(item.get("name", "")).strip()
+        if not model_name or "embed" in model_name.lower():
+            continue
+
+        tag_caps = item.get("capabilities")
+        if isinstance(tag_caps, list):
+            lower_caps = [str(c).strip().lower() for c in tag_caps]
+            if "vision" in lower_caps:
+                vision_models.append(model_name)
+                continue
+            if "embedding" in lower_caps and "completion" not in lower_caps:
+                continue
+
+        info = _fetch_ollama_model_info(model_name, base_url)
+        caps = info.get("capabilities") if info else None
+        if isinstance(caps, list):
+            if "vision" in [str(c).strip().lower() for c in caps]:
+                vision_models.append(model_name)
+        elif any(hint in model_name.lower() for hint in VISION_NAME_HINTS):
             vision_models.append(model_name)
 
+    logger.info("Detected Ollama vision models from %s: %s", base_url, vision_models)
     _vision_models_cache["ts"] = now
     _vision_models_cache["models"] = vision_models
     return list(vision_models)
@@ -125,17 +194,21 @@ def analyze_image_bytes(
 
     if clean_provider == "ollama":
         settings = get_settings()
+        base_url = normalize_ollama_url(settings.ollama_base_url)
         vision_models = list_ollama_vision_models()
         if not vision_models:
             raise ValueError(
-                "No local Ollama vision model found. Pull one first: 'ollama pull qwen3-vl:4b' "
-                "(or 'ollama pull qwen3-vl:2b' for faster light usage), then click Refresh Workspace."
+                "No local Ollama vision model found. Pull one first: 'ollama pull qwen3-vl:2b-instruct' "
+                "(direct non-thinking model), then click Refresh Workspace."
             )
 
         requested = (model_name or "").strip()
         resolved_model = requested if requested in vision_models else vision_models[0]
 
-        payload = {
+        model_info = _fetch_ollama_model_info(resolved_model, base_url)
+        think_override = _get_think_override(model_info)
+
+        payload: dict[str, Any] = {
             "model": resolved_model,
             "messages": [
                 {
@@ -146,19 +219,66 @@ def analyze_image_bytes(
             ],
             "stream": False,
             "keep_alive": "15m",
+            "options": {
+                "num_predict": 2048,
+                "num_ctx": 8192,
+            },
         }
-        url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
-        logger.info("Running Ollama vision | model=%s | file=%s", resolved_model, filename)
+        if think_override is not None:
+            payload["think"] = think_override
+
+        url = f"{base_url}/api/chat"
+        logger.info(
+            "Running Ollama vision | model=%s | file=%s | think=%s",
+            resolved_model,
+            filename,
+            payload.get("think", "default"),
+        )
         resp = requests.post(url, json=payload, timeout=180)
+        if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
+            logger.info("Model '%s' rejected 'think' parameter; retrying without it.", resolved_model)
+            payload.pop("think", None)
+            resp = requests.post(url, json=payload, timeout=180)
         resp.raise_for_status()
+
         data = resp.json()
-        answer = str(data.get("message", {}).get("content", "")).strip()
+        message = data.get("message") if isinstance(data.get("message"), dict) else {}
+        content, thinking = _extract_content_and_thinking(message)
+        done_reason = str(data.get("done_reason") or "unknown")
+        eval_count = data.get("eval_count", 0)
+
+        logger.info(
+            "Ollama vision finished | model=%s | content_len=%d | thinking_len=%d | done_reason=%s | eval_count=%s",
+            resolved_model,
+            len(content),
+            len(thinking),
+            done_reason,
+            eval_count,
+        )
+
+        if content:
+            answer = content
+        elif thinking:
+            answer = (
+                f"> **Note:** `{resolved_model}` ne apna jawab `thinking` trace mein diya "
+                f"(final `content` khaali tha, `done_reason={done_reason}`, `eval_count={eval_count}`). "
+                "Seedhe aur fast answer ke liye `ollama pull qwen3-vl:2b-instruct` try karein.\n\n"
+                f"{thinking}"
+            )
+        else:
+            answer = (
+                f"`{resolved_model}` ne khaali response diya "
+                f"(`done_reason={done_reason}`, `eval_count={eval_count}`). "
+                "Isse fix karne ke liye `ollama pull qwen3-vl:2b-instruct` run karein "
+                "ya dropdown se `llava:latest` select karke dubara try karein."
+            )
+
         return {
             "provider_used": "ollama",
             "model_used": resolved_model,
             "mime_type": mime_type,
             "filename": filename or "image",
-            "answer": answer or "No text response was returned by the vision model.",
+            "answer": answer,
         }
 
     if clean_provider == "gemini":
