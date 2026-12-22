@@ -1,12 +1,12 @@
 """
-Vision & Image Reader Module for SolveMate AI (Level 5 — Step 29).
-Supports local Ollama vision models (handles thinking variants + instruct models)
-and optional Gemini Vision via langchain-google-genai.
+Vision & Image Reader Module for SolveMate AI (Level 5 — Manual Offline / Gemini Switch).
+Supports explicit selection:
+- ollama: strictly offline using installed local Ollama vision models (e.g., llava:latest)
+- gemini: strictly online using Gemini Vision (gemini-3.8-flash / gemini-3.5-flash-lite)
 """
 
 import base64
 import logging
-import os
 import re
 import time
 from typing import Any
@@ -14,7 +14,12 @@ from typing import Any
 import requests
 
 from backend.app.core.config import get_settings
-from backend.app.core.llm_factory import DEFAULT_GEMINI_MODELS, normalize_ollama_url
+from backend.app.core.llm_factory import (
+    DEFAULT_GEMINI_MODELS,
+    get_gemini_api_key,
+    has_gemini_api_key,
+    normalize_ollama_url,
+)
 
 logger = logging.getLogger("solvemate.vision")
 
@@ -53,7 +58,6 @@ def detect_image_mime(image_bytes: bytes) -> str:
 
 
 def _fetch_ollama_model_info(model_name: str, base_url: str) -> dict[str, Any] | None:
-    """Fetch /api/show metadata for an installed Ollama model."""
     url = f"{base_url}/api/show"
     try:
         resp = requests.post(url, json={"model": model_name}, timeout=4.0)
@@ -66,7 +70,6 @@ def _fetch_ollama_model_info(model_name: str, base_url: str) -> dict[str, Any] |
 
 
 def _get_think_override(model_info: dict[str, Any] | None) -> bool | str | None:
-    """Pick the lightest supported 'think' setting from /api/show metadata."""
     if not model_info:
         return None
 
@@ -84,12 +87,10 @@ def _get_think_override(model_info: dict[str, Any] | None) -> bool | str | None:
     caps = model_info.get("capabilities")
     if isinstance(caps, list) and "thinking" in [str(c).strip().lower() for c in caps]:
         return False
-
     return None
 
 
 def _extract_content_and_thinking(message: dict[str, Any]) -> tuple[str, str]:
-    """Separate visible answer content and reasoning trace (including inline <think> tags)."""
     content = str(message.get("content") or "").strip()
     thinking = str(message.get("thinking") or "").strip()
 
@@ -174,6 +175,136 @@ def _extract_content_text(content: Any) -> str:
     return str(content).strip()
 
 
+def _run_ollama_vision(
+    image_b64: str,
+    mime_type: str,
+    cleaned_prompt: str,
+    filename: str,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    settings = get_settings()
+    base_url = normalize_ollama_url(settings.ollama_base_url)
+    vision_models = list_ollama_vision_models()
+    if not vision_models:
+        raise ValueError(
+            "Koi local Ollama vision model nahi mila. Ollama running check karein aur "
+            "'llava:latest' installed hona chahiye — ya Online (Gemini) select karein."
+        )
+
+    requested = (model_name or "").strip()
+    resolved_model = requested if requested in vision_models else vision_models[0]
+
+    model_info = _fetch_ollama_model_info(resolved_model, base_url)
+    think_override = _get_think_override(model_info)
+
+    payload: dict[str, Any] = {
+        "model": resolved_model,
+        "messages": [
+            {
+                "role": "user",
+                "content": cleaned_prompt,
+                "images": [image_b64],
+            }
+        ],
+        "stream": False,
+        "keep_alive": "15m",
+        "options": {
+            "num_predict": 2048,
+            "num_ctx": 8192,
+        },
+    }
+    if think_override is not None:
+        payload["think"] = think_override
+
+    url = f"{base_url}/api/chat"
+    logger.info(
+        "Running Ollama vision | model=%s | file=%s | think=%s",
+        resolved_model,
+        filename,
+        payload.get("think", "default"),
+    )
+    resp = requests.post(url, json=payload, timeout=180)
+    if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
+        payload.pop("think", None)
+        resp = requests.post(url, json=payload, timeout=180)
+    resp.raise_for_status()
+
+    data = resp.json()
+    message = data.get("message") if isinstance(data.get("message"), dict) else {}
+    content, thinking = _extract_content_and_thinking(message)
+    done_reason = str(data.get("done_reason") or "unknown")
+    eval_count = data.get("eval_count", 0)
+
+    if content:
+        answer = content
+    elif thinking:
+        answer = (
+            f"> **Note:** `{resolved_model}` ne apna jawab `thinking` trace mein diya "
+            f"(`done_reason={done_reason}`, `eval_count={eval_count}`).\n\n{thinking}"
+        )
+    else:
+        answer = (
+            f"`{resolved_model}` ne khaali response diya "
+            f"(`done_reason={done_reason}`, `eval_count={eval_count}`). "
+            "Better screenshot accuracy ke liye Online (Gemini) mode try karein."
+        )
+
+    return {
+        "provider_used": "ollama",
+        "model_used": resolved_model,
+        "mime_type": mime_type,
+        "filename": filename or "image",
+        "answer": answer,
+    }
+
+
+def _run_gemini_vision(
+    image_b64: str,
+    mime_type: str,
+    cleaned_prompt: str,
+    filename: str,
+    model_name: str | None = None,
+) -> dict[str, Any]:
+    api_key = get_gemini_api_key()
+    if not api_key:
+        raise ValueError(
+            "GEMINI_API_KEY .env file mein missing hai. Key add karein ya Offline (Ollama) select karein."
+        )
+    try:
+        from langchain_core.messages import HumanMessage
+        from langchain_google_genai import ChatGoogleGenerativeAI
+    except ImportError as exc:
+        raise ValueError(
+            "Gemini Vision ke liye 'pip install langchain-google-genai' chalayein."
+        ) from exc
+
+    requested = (model_name or "").strip()
+    resolved_model = requested if requested in DEFAULT_GEMINI_MODELS else DEFAULT_GEMINI_MODELS[0]
+    logger.info("Running Gemini vision | model=%s | file=%s", resolved_model, filename)
+    llm = ChatGoogleGenerativeAI(
+        model=resolved_model,
+        api_key=api_key,
+        temperature=0.1,
+        timeout=30,
+        max_retries=1,
+    )
+    msg = HumanMessage(
+        content=[
+            {"type": "text", "text": cleaned_prompt},
+            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
+        ]
+    )
+    reply = llm.invoke([msg])
+    answer = _extract_content_text(getattr(reply, "content", ""))
+    return {
+        "provider_used": "gemini",
+        "model_used": resolved_model,
+        "mime_type": mime_type,
+        "filename": filename or "image",
+        "answer": answer or "No text response was returned by Gemini Vision.",
+    }
+
+
 def analyze_image_bytes(
     image_bytes: bytes,
     prompt: str = "",
@@ -181,7 +312,7 @@ def analyze_image_bytes(
     provider: str = "ollama",
     model_name: str | None = None,
 ) -> dict[str, Any]:
-    """Analyze PNG/JPEG/WebP image bytes with local Ollama Vision or Gemini Vision."""
+    """Analyze PNG/JPEG/WebP bytes strictly with the user-chosen provider ('ollama' or 'gemini')."""
     if not image_bytes:
         raise ValueError("Uploaded image is empty.")
     if len(image_bytes) > MAX_IMAGE_BYTES:
@@ -193,135 +324,18 @@ def analyze_image_bytes(
     image_b64 = base64.b64encode(image_bytes).decode("ascii")
 
     if clean_provider == "ollama":
-        settings = get_settings()
-        base_url = normalize_ollama_url(settings.ollama_base_url)
-        vision_models = list_ollama_vision_models()
-        if not vision_models:
-            raise ValueError(
-                "No local Ollama vision model found. Pull one first: 'ollama pull qwen3-vl:2b-instruct' "
-                "(direct non-thinking model), then click Refresh Workspace."
-            )
-
-        requested = (model_name or "").strip()
-        resolved_model = requested if requested in vision_models else vision_models[0]
-
-        model_info = _fetch_ollama_model_info(resolved_model, base_url)
-        think_override = _get_think_override(model_info)
-
-        payload: dict[str, Any] = {
-            "model": resolved_model,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": cleaned_prompt,
-                    "images": [image_b64],
-                }
-            ],
-            "stream": False,
-            "keep_alive": "15m",
-            "options": {
-                "num_predict": 2048,
-                "num_ctx": 8192,
-            },
-        }
-        if think_override is not None:
-            payload["think"] = think_override
-
-        url = f"{base_url}/api/chat"
-        logger.info(
-            "Running Ollama vision | model=%s | file=%s | think=%s",
-            resolved_model,
-            filename,
-            payload.get("think", "default"),
-        )
-        resp = requests.post(url, json=payload, timeout=180)
-        if resp.status_code == 400 and "think" in payload and "think" in resp.text.lower():
-            logger.info("Model '%s' rejected 'think' parameter; retrying without it.", resolved_model)
-            payload.pop("think", None)
-            resp = requests.post(url, json=payload, timeout=180)
-        resp.raise_for_status()
-
-        data = resp.json()
-        message = data.get("message") if isinstance(data.get("message"), dict) else {}
-        content, thinking = _extract_content_and_thinking(message)
-        done_reason = str(data.get("done_reason") or "unknown")
-        eval_count = data.get("eval_count", 0)
-
-        logger.info(
-            "Ollama vision finished | model=%s | content_len=%d | thinking_len=%d | done_reason=%s | eval_count=%s",
-            resolved_model,
-            len(content),
-            len(thinking),
-            done_reason,
-            eval_count,
-        )
-
-        if content:
-            answer = content
-        elif thinking:
-            answer = (
-                f"> **Note:** `{resolved_model}` ne apna jawab `thinking` trace mein diya "
-                f"(final `content` khaali tha, `done_reason={done_reason}`, `eval_count={eval_count}`). "
-                "Seedhe aur fast answer ke liye `ollama pull qwen3-vl:2b-instruct` try karein.\n\n"
-                f"{thinking}"
-            )
-        else:
-            answer = (
-                f"`{resolved_model}` ne khaali response diya "
-                f"(`done_reason={done_reason}`, `eval_count={eval_count}`). "
-                "Isse fix karne ke liye `ollama pull qwen3-vl:2b-instruct` run karein "
-                "ya dropdown se `llava:latest` select karke dubara try karein."
-            )
-
-        return {
-            "provider_used": "ollama",
-            "model_used": resolved_model,
-            "mime_type": mime_type,
-            "filename": filename or "image",
-            "answer": answer,
-        }
+        return _run_ollama_vision(image_b64, mime_type, cleaned_prompt, filename, model_name)
 
     if clean_provider == "gemini":
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            raise ValueError("GEMINI_API_KEY is missing in .env.")
-        try:
-            from langchain_core.messages import HumanMessage
-            from langchain_google_genai import ChatGoogleGenerativeAI
-        except ImportError as exc:
-            raise ValueError(
-                "Install 'langchain-google-genai' (pip install langchain-google-genai) to use Gemini Vision."
-            ) from exc
-
-        resolved_model = (model_name or DEFAULT_GEMINI_MODELS[0]).strip()
-        logger.info("Running Gemini vision | model=%s | file=%s", resolved_model, filename)
-        llm = ChatGoogleGenerativeAI(
-            model=resolved_model,
-            google_api_key=api_key,
-            temperature=0.1,
-        )
-        msg = HumanMessage(
-            content=[
-                {"type": "text", "text": cleaned_prompt},
-                {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_b64}"}},
-            ]
-        )
-        reply = llm.invoke([msg])
-        answer = _extract_content_text(getattr(reply, "content", ""))
-        return {
-            "provider_used": "gemini",
-            "model_used": resolved_model,
-            "mime_type": mime_type,
-            "filename": filename or "image",
-            "answer": answer or "No text response was returned by Gemini Vision.",
-        }
+        return _run_gemini_vision(image_b64, mime_type, cleaned_prompt, filename, model_name)
 
     raise ValueError(
-        f"Unsupported vision provider: '{clean_provider}'. Use 'ollama' or 'gemini'."
+        f"Unsupported vision provider: '{clean_provider}'. Choose 'ollama' (Offline) or 'gemini' (Online)."
     )
 
 
 if __name__ == "__main__":
-    print("=== SolveMate AI: Vision Model Check ===")
+    print("=== SolveMate AI: Vision Mode Check ===")
+    print("Gemini API Key Configured    :", has_gemini_api_key())
     print("Detected Ollama Vision Models:", list_ollama_vision_models(force_refresh=True))
-    print("========================================")
+    print("=======================================")

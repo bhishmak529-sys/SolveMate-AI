@@ -1,8 +1,8 @@
 """
-SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Vision Studio).
+SolveMate AI — Level 5 Bento Command Center UI (SSE Streaming + Manual Vision Switch).
 Features:
 - Real-time word-by-word SSE streaming + live tool status trace in AI Chat
-- Vision Studio for PNG/JPEG/WebP upload & optional camera capture (Ollama/Gemini)
+- Vision Studio with direct Offline (Ollama) / Online (Gemini) switch
 - Instant Command Bar with 1-click prompt launchers
 - Elevated Bento Box Cards + Live Engine Stack matrix + /api/snapshot cache
 """
@@ -136,20 +136,21 @@ DEFAULT_MODELS_INFO: dict[str, Any] = {
     "groq_configured": False,
     "groq_models": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
     "gemini_configured": False,
-    "gemini_models": ["gemini-2.5-flash", "gemini-2.5-pro"],
+    "gemini_models": ["gemini-3.8-flash", "gemini-3.5-flash-lite"],
 }
 
 
 @st.cache_data(ttl=15, show_spinner=False)
 def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> dict[str, Any]:
     endpoint = "/api/snapshot?refresh_models=true" if refresh_models else "/api/snapshot"
-    data, err = call_backend("GET", endpoint, timeout=5)
+    data, err = call_backend("GET", endpoint, timeout=12)
     if err or not data:
         return {
             "health": None,
             "health_err": err or "Backend unavailable",
             "models": DEFAULT_MODELS_INFO,
             "vision_models": [],
+            "vision_gemini_ready": False,
             "sessions": [],
             "tasks": [],
             "documents": [],
@@ -162,6 +163,7 @@ def _fetch_snapshot_cached(backend_url: str, refresh_models: bool = False) -> di
         "health_err": None,
         "models": data.get("models") or DEFAULT_MODELS_INFO,
         "vision_models": data.get("vision_models") or [],
+        "vision_gemini_ready": bool(data.get("vision_gemini_ready", False)),
         "sessions": data.get("sessions") or [],
         "tasks": data.get("tasks") or [],
         "documents": data.get("documents") or [],
@@ -371,15 +373,19 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
     pending_count = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
     models_info = snapshot["models"]
     vision_count = len(snapshot.get("vision_models") or [])
+    gemini_ready = bool(snapshot.get("vision_gemini_ready") or models_info.get("gemini_configured"))
 
     with st.sidebar:
         render_brand_block()
 
+        vision_badge = f" ({vision_count}+G)" if (vision_count and gemini_ready) else (
+            f" ({vision_count})" if vision_count else (" (G)" if gemini_ready else "")
+        )
         nav_items = [
             ("Command Center", "⌘  Command Center"),
             ("AI Chat", "💬  AI Chat"),
             ("AI Workflow", "⚡  Workflow Studio"),
-            ("Vision Studio", f"👁  Vision Studio ({vision_count})" if vision_count else "👁  Vision Studio"),
+            ("Vision Studio", f"👁  Vision Studio{vision_badge}"),
             ("Python Sandbox", "🐍  Python Sandbox"),
             (
                 "Approvals & Checklists",
@@ -426,7 +432,7 @@ def render_sidebar(snapshot: dict[str, Any]) -> str:
         elif chosen_provider == "groq":
             model_options = models_info.get("groq_models") or ["llama-3.3-70b-versatile"]
         else:
-            model_options = models_info.get("gemini_models") or ["gemini-2.5-flash"]
+            model_options = models_info.get("gemini_models") or ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
 
         if st.session_state.selected_model not in model_options:
             st.session_state.selected_model = model_options[0]
@@ -516,7 +522,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     active_model = f"{st.session_state.selected_provider}:{st.session_state.selected_model}"
     render_hero(
         "SolveMate Command Center",
-        "Local-first multi-model AI agent workspace with SSE Streaming, Vision Studio, Hybrid RAG & Python Sandbox.",
+        "Local-first multi-model AI agent workspace with SSE Streaming, Vision Studio, RAG & Python Sandbox.",
         chips=[active_model, "Level 5 · Vision", "Fast Cache ON"],
     )
 
@@ -526,7 +532,7 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
     pct_done = int((done_items / total_items) * 100) if total_items else 0
     pending_tasks = sum(1 for t in snapshot["tasks"] if t.get("status") == "pending_approval")
     vision_models = snapshot.get("vision_models") or []
-    gemini_ready = bool(snapshot["models"].get("gemini_configured"))
+    gemini_ready = bool(snapshot.get("vision_gemini_ready") or snapshot["models"].get("gemini_configured"))
 
     render_kpi_grid(
         [
@@ -621,8 +627,8 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
                 render_bento_card_header(
                     "👁",
                     "Vision Studio",
-                    "Image Reader",
-                    "Upload error screenshots, diagrams, or handwritten notes for local Ollama or Gemini analysis.",
+                    "Ollama / Gemini",
+                    "Choose Offline (Ollama) or Online (Gemini) directly for screenshots, OCR & diagrams.",
                 )
                 st.button(
                     "Open Vision Studio ->",
@@ -666,7 +672,11 @@ def render_dashboard_page(snapshot: dict[str, Any]) -> None:
         render_section_heading("Live Engine Stack")
         is_online = snapshot["health"] is not None
         vision_ready = len(vision_models) > 0 or gemini_ready
-        vision_label = f"{len(vision_models)} Local" if vision_models else ("Gemini" if gemini_ready else "Needs VLM")
+        vision_label = (
+            "Both Ready" if (vision_models and gemini_ready)
+            else ("Offline" if vision_models
+                  else ("Gemini" if gemini_ready else "Setup"))
+        )
 
         with st.container(key="bento_stack"):
             render_capability_matrix(
@@ -1002,30 +1012,23 @@ def render_workflow_page() -> None:
                 )
 
 
-# --- Page 4: Vision Studio (NEW Level 5 — Step 29) ---
+# --- Page 4: Vision Studio (Manual Offline Ollama vs Online Gemini Switch) ---
 
 
 def render_vision_page(snapshot: dict[str, Any]) -> None:
     vision_models = snapshot.get("vision_models") or []
     models_info = snapshot["models"]
-    gemini_ready = bool(models_info.get("gemini_configured"))
+    gemini_ready = bool(snapshot.get("vision_gemini_ready") or models_info.get("gemini_configured"))
 
     render_hero(
         "Vision Studio (Image Reader)",
-        "Analyze error screenshots, code snippets, diagrams, or handwritten notes locally or via Gemini Vision.",
+        "Apni marzi se Offline (Ollama) ya Online (Gemini) select karein — screenshots, OCR, errors & diagrams ke liye.",
         chips=[
-            f"Ollama VLM: {vision_models[0]}" if vision_models else "Ollama VLM: Not Pulled",
-            "PNG / JPEG / WebP",
-            "Max 8 MB",
+            f"Offline: {vision_models[0]}" if vision_models else "Offline: No VLM",
+            "Online: Gemini Ready" if gemini_ready else "Online: Needs API Key",
+            "PNG / JPEG / WebP · 8 MB",
         ],
     )
-
-    if not vision_models and not gemini_ready:
-        st.info(
-            "Local vision model abhi installed nahi hai. Terminal mein chalayein: "
-            "`ollama pull qwen3-vl:4b` (ya lighter `ollama pull qwen3-vl:2b`), "
-            "phir sidebar mein **Refresh Workspace** click karein."
-        )
 
     presets = [
         (
@@ -1081,26 +1084,47 @@ def render_vision_page(snapshot: dict[str, Any]) -> None:
 
     with col_right:
         with st.container(key="bento_vis_controls"):
-            st.caption("VISION ENGINE & PROMPT")
+            st.caption("CHOOSE ENGINE (OFFLINE YA GEMINI)")
             v_providers = ["ollama", "gemini"]
             if st.session_state.vision_provider not in v_providers:
                 st.session_state.vision_provider = "ollama"
 
-            chosen_v_prov = st.selectbox(
-                "Vision Provider",
+            chosen_v_prov = st.radio(
+                "Vision Mode",
                 options=v_providers,
                 key="vision_provider",
+                horizontal=True,
+                label_visibility="collapsed",
                 format_func=lambda p: (
-                    f"Ollama Local ({len(vision_models)} ready)"
+                    f"💻 Offline · Ollama ({len(vision_models)} ready)"
                     if p == "ollama"
-                    else f"Gemini Vision ({'Ready' if gemini_ready else 'Needs GEMINI_API_KEY'})"
+                    else f"☁ Online · Gemini ({'Ready' if gemini_ready else 'Needs Key'})"
                 ),
             )
 
             if chosen_v_prov == "ollama":
-                v_model_opts = vision_models if vision_models else ["(pull qwen3-vl:4b first)"]
+                if not vision_models:
+                    st.warning(
+                        "Koi local Ollama vision model detect nahi hua. Ollama running check karein, "
+                        "ya upar **Online · Gemini** choose karein."
+                    )
+                v_model_opts = vision_models if vision_models else ["(no local vision model found)"]
             else:
-                v_model_opts = models_info.get("gemini_models") or ["gemini-2.5-flash"]
+                if not gemini_ready:
+                    st.warning(
+                        "Online Gemini ke liye `.env` mein `GEMINI_API_KEY` add karein "
+                        "aur sidebar mein **Refresh Workspace** click karein."
+                    )
+                v_model_opts = models_info.get("gemini_models") or [
+                    "gemini-3.8-flash",
+                    "gemini-3.5-flash-lite",
+                ]
+
+            if (
+                "vision_model_select" not in st.session_state
+                or st.session_state.vision_model_select not in v_model_opts
+            ):
+                st.session_state.vision_model_select = v_model_opts[0]
 
             chosen_v_model = st.selectbox(
                 "Vision Model",
@@ -1119,15 +1143,20 @@ def render_vision_page(snapshot: dict[str, Any]) -> None:
                 (chosen_v_prov == "ollama" and bool(vision_models))
                 or (chosen_v_prov == "gemini" and gemini_ready)
             )
+            btn_label = (
+                "💻 Analyze Offline (Ollama)"
+                if chosen_v_prov == "ollama"
+                else "☁ Analyze Online (Gemini)"
+            )
             run_vision = st.button(
-                "👁 Analyze Image",
+                btn_label,
                 type="primary",
                 width="stretch",
                 disabled=not can_submit,
             )
 
     if run_vision and active_image is not None:
-        with st.spinner(f"Analyzing image with {chosen_v_prov} / {chosen_v_model}..."):
+        with st.spinner(f"Analyzing with {chosen_v_prov} / {chosen_v_model}..."):
             res, err = call_backend(
                 "POST",
                 "/api/vision/analyze",

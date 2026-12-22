@@ -1,10 +1,9 @@
 """
-FastAPI Backend Entry Point for SolveMate AI (Level 5 — SSE Streaming + Vision Studio).
+FastAPI Backend Entry Point for SolveMate AI (Level 5 — SSE Streaming + Manual Vision Switch).
 """
 
 import json
 import logging
-import os
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from uuid import uuid4
@@ -28,7 +27,11 @@ from backend.app.automation.task_executor import (
     toggle_checklist_item,
 )
 from backend.app.core.config import get_settings
-from backend.app.core.llm_factory import DEFAULT_GEMINI_MODELS, list_available_providers
+from backend.app.core.llm_factory import (
+    DEFAULT_GEMINI_MODELS,
+    has_gemini_api_key,
+    list_available_providers,
+)
 from backend.app.memory.database import (
     delete_session,
     delete_user_memory,
@@ -79,7 +82,7 @@ async def lifespan(_app: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     description="Think. Research. Plan. Execute. Verify. — Local AI Problem-Solving Agent API",
-    version="0.8.0",
+    version="0.8.2",
     lifespan=lifespan,
 )
 
@@ -259,7 +262,7 @@ def get_available_models(refresh: bool = Query(default=False)) -> dict[str, Any]
 def get_vision_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
     return {
         "ollama_vision_models": list_ollama_vision_models(force_refresh=refresh),
-        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "gemini_configured": has_gemini_api_key(),
         "gemini_models": DEFAULT_GEMINI_MODELS,
     }
 
@@ -276,6 +279,7 @@ def get_workspace_snapshot(refresh_models: bool = Query(default=False)) -> dict[
         },
         "models": list_available_providers(force_refresh=refresh_models),
         "vision_models": list_ollama_vision_models(force_refresh=refresh_models),
+        "vision_gemini_ready": has_gemini_api_key(),
         "sessions": list_sessions(),
         "tasks": list_tasks(),
         "documents": list_documents(),
@@ -316,16 +320,21 @@ def analyze_uploaded_image(
             prompt=prompt,
             filename=filename,
             provider=provider,
-            model_name=model_name,
+            model_name=(model_name or "").strip() or None,
         )
         return VisionResponse(**result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Error while running /api/vision/analyze")
+        hint = (
+            "Internet aur GEMINI_API_KEY check karein, ya Offline (Ollama) select karein."
+            if provider == "gemini"
+            else "Ollama running aur local vision model check karein, ya Online (Gemini) select karein."
+        )
         raise HTTPException(
             status_code=500,
-            detail=f"Vision analysis failed ({type(exc).__name__}). Check Ollama/Gemini status.",
+            detail=f"Vision analysis failed ({type(exc).__name__}). {hint}",
         ) from None
 
 

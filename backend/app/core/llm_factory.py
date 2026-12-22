@@ -1,11 +1,12 @@
 """
-Dynamic Multi-Model LLM Factory & Smart Auto-Router (Level 4 — Cached & Fast).
-Supports all local Ollama models (cached) plus optional Groq and Gemini APIs.
+Dynamic Multi-Model LLM Factory & Smart Auto-Router (Level 5 — Cached & .env Safe).
+Supports installed local Ollama models plus optional Groq and Gemini APIs.
 """
 
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -47,9 +48,45 @@ DEFAULT_GROQ_MODELS = [
 ]
 
 DEFAULT_GEMINI_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
 ]
+
+
+def _read_env_or_dotenv(names: tuple[str, ...]) -> str:
+    """Read the first non-empty key from process environment, falling back to project .env."""
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            return val
+
+    env_path = Path(__file__).resolve().parents[3] / ".env"
+    if env_path.is_file():
+        try:
+            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, raw_val = line.split("=", 1)
+                if key.strip() in names:
+                    cleaned = raw_val.strip().strip('"').strip("'")
+                    if cleaned:
+                        return cleaned
+        except OSError as exc:
+            logger.warning("Could not read .env at %s: %s", env_path, exc)
+    return ""
+
+
+def get_gemini_api_key() -> str:
+    return _read_env_or_dotenv(("GEMINI_API_KEY", "GOOGLE_API_KEY"))
+
+
+def has_gemini_api_key() -> bool:
+    return bool(get_gemini_api_key())
+
+
+def get_groq_api_key() -> str:
+    return _read_env_or_dotenv(("GROQ_API_KEY",))
 
 
 def normalize_ollama_url(base_url: str) -> str:
@@ -106,9 +143,9 @@ def list_available_providers(force_refresh: bool = False) -> dict[str, Any]:
         "default_provider": "ollama",
         "default_model": settings.ollama_model,
         "ollama_models": list_ollama_models(force_refresh=force_refresh),
-        "groq_configured": bool(os.getenv("GROQ_API_KEY", "").strip()),
+        "groq_configured": bool(get_groq_api_key()),
         "groq_models": DEFAULT_GROQ_MODELS,
-        "gemini_configured": bool(os.getenv("GEMINI_API_KEY", "").strip()),
+        "gemini_configured": has_gemini_api_key(),
         "gemini_models": DEFAULT_GEMINI_MODELS,
     }
 
@@ -153,7 +190,7 @@ def get_chat_model(
         return llm, "ollama", resolved_model
 
     if clean_provider == "groq":
-        api_key = os.getenv("GROQ_API_KEY", "").strip()
+        api_key = get_groq_api_key()
         if not api_key:
             raise ValueError("GROQ_API_KEY is missing in .env.")
         try:
@@ -172,7 +209,7 @@ def get_chat_model(
         return llm, "groq", resolved_model
 
     if clean_provider == "gemini":
-        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        api_key = get_gemini_api_key()
         if not api_key:
             raise ValueError("GEMINI_API_KEY is missing in .env.")
         try:
@@ -185,7 +222,7 @@ def get_chat_model(
         resolved_model = (model_name or DEFAULT_GEMINI_MODELS[0]).strip()
         llm = ChatGoogleGenerativeAI(
             model=resolved_model,
-            google_api_key=api_key,
+            api_key=api_key,
             temperature=temperature,
         )
         return llm, "gemini", resolved_model
